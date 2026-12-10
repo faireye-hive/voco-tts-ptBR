@@ -82,7 +82,7 @@ class MelVocoder(nn.Module):
         with torch.autocast(device_type=mel.device.type, enabled=False):
             spectrum = torch.polar(mag.clamp(-14, 6).exp(), phase).transpose(1, 2)
             # Centered iSTFT needs one additional frame to reconstruct T*hop.
-            spectrum = F.pad(spectrum, (0, 1), mode="replicate")
+            spectrum = torch.cat((spectrum, spectrum[..., -1:]), dim=-1)
             wave = torch.istft(spectrum, c.n_fft, c.hop, window=self.window, center=True,
                                length=mel.shape[1] * c.hop)
             if lengths is not None:
