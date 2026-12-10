@@ -274,6 +274,18 @@ def main():
             unwrap(critic).load_state_dict(state["critic"])
             dopt.load_state_dict(state["doptimizer"])
             ds_scaler.load_state_dict(state["dscaler"])
+        # load_state_dict restores old param-group options as well as moments.
+        # Reapply the explicitly selected backend and place fused step counters
+        # on the parameter device, preserving their values.
+        for optimizer in (opt,dopt):
+            if optimizer is None: continue
+            for group in optimizer.param_groups:
+                group["fused"]=fused
+                if fused: group["foreach"]=False
+                for parameter in group["params"]:
+                    counter=optimizer.state.get(parameter,{}).get("step")
+                    if torch.is_tensor(counter):
+                        optimizer.state[parameter]["step"]=counter.to(parameter.device if fused else "cpu")
         step=int(state["step"])
     elif (out/"last.pt").exists():
         raise FileExistsError("Use --resume or a new output directory")
