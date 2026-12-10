@@ -10,9 +10,10 @@ def masked_mean(value, mask):
 
 
 def magnitude(wave, fft, hop, window):
-    spectrum = torch.stft(wave.float(), fft, hop, window=window, center=True, pad_mode="constant", return_complex=True)
-    # sqrt(re^2 + im^2 + eps): finite gradient at exact zeros (padding, silence).
-    return torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
+    with torch.autocast(device_type=wave.device.type, enabled=False):
+        spectrum = torch.stft(wave.float(), fft, hop, window=window.float(), center=True, pad_mode="constant", return_complex=True)
+        # Keep spectral magnitudes and gradients in FP32 even under critic AMP.
+        return torch.view_as_real(spectrum).square().sum(-1).add(1e-9).sqrt()
 
 
 def mel_filterbank(sample_rate, fft, n_mels):
@@ -118,13 +119,13 @@ class Discriminators(nn.Module):
 
 
 def discriminator_loss(real, fake):
-    return sum((r-1).square().mean() + f.square().mean()
+    return sum((r.float()-1).square().mean() + f.float().square().mean()
                for (r, _), (f, _) in zip(real, fake)) / len(real)
 
 
 def generator_gan_loss(real, fake):
-    adversarial = sum((f-1).square().mean() for f, _ in fake) / len(fake)
-    matching = sum(F.l1_loss(f, r.detach())
+    adversarial = sum((f.float()-1).square().mean() for f, _ in fake) / len(fake)
+    matching = sum(F.l1_loss(f.float(), r.detach().float())
                    for (_, rs), (_, fs) in zip(real, fake) for r, f in zip(rs, fs))
     matching = matching / sum(len(fs) for _, fs in fake)
     return adversarial, matching
