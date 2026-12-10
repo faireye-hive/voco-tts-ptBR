@@ -14,6 +14,8 @@ import os
 from pathlib import Path
 import time
 import torch
+import torch.distributed as dist
+from datetime import timedelta
 from torch import nn
 from torch.nn import functional as F
 from .config import CHECKPOINT_FORMAT, Config
@@ -126,6 +128,35 @@ def teacher_probability(step, hold, ramp, final):
     return 1.0 if step < hold else max(final, 1.0 - (1.0 - final) * (step - hold) / max(ramp, 1))
 
 
+def sync_gradients(module):
+    """Synchronous data parallelism; average gradients before clipping/AdamW.
+    Explicit collectives preserve the existing GAN/autograd.grad objective.
+    All ranks must enter in identical order. Missing gradients are handled
+    without turning globally unused parameters into AdamW updates.
+    """
+    if not dist.is_initialized():
+        return
+    params = [p for p in module.parameters() if p.requires_grad]
+    if not params:
+        return
+    # Model and critics use FP32 parameters; one coalesced NCCL reduction.
+    flags = torch.tensor([p.grad is not None for p in params],
+                         device=params[0].device, dtype=torch.float32)
+    flat = torch.cat([flags] + [
+        (p.grad.detach() if p.grad is not None else torch.zeros_like(p)).reshape(-1)
+        for p in params])
+    dist.all_reduce(flat, op=dist.ReduceOp.SUM)
+    used = flat[:len(params)].tolist()
+    offset = len(params)
+    for p, n in zip(params, used):
+        view = flat[offset:offset + p.numel()].view_as(p)
+        offset += p.numel()
+        if n:
+            p.grad = (view / dist.get_world_size()).contiguous()
+        else:
+            p.grad = None
+
+
 def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe):
     weights = recipe["weights"]
     start = (recipe.get("branched_from") or {}).get("step", 0)
@@ -142,6 +173,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
         critic_optimizer.zero_grad(set_to_none=True)
         d_loss = discriminator_loss(critics(real), critics(fake.detach()))
         d_loss.backward()
+        sync_gradients(critics)
         nn.utils.clip_grad_norm_(critics.parameters(), 10, error_if_nonfinite=True)
         critic_optimizer.step()
         critics.requires_grad_(False)
@@ -166,6 +198,7 @@ def optimize_step(system, critics, optimizer, critic_optimizer, batch, step, rec
             critics.requires_grad_(True)
     else:
         loss.backward()
+    sync_gradients(system)
     grad = nn.utils.clip_grad_norm_(system.parameters(), recipe["grad_clip"], error_if_nonfinite=True)
     optimizer.step()
     return {**{k: float(v.detach()) for k, v in metrics.items()}, "loss": float(loss.detach()), "grad_norm": float(grad),
@@ -318,7 +351,21 @@ def main():
     parser.add_argument("--switched-excitation", action="store_true", help="Excite the harmonic branch with noise instead "
                         "of pulses in unvoiced frames (recorded voicing in training, predicted at inference)")
     parser.add_argument("--no-preload", action="store_true", help="Load feature files lazily instead of before the first step")
+    parser.add_argument("--max-inference-params", type=int, default=8_100_000)
     args = parser.parse_args()
+    world = int(os.environ.get("WORLD_SIZE", "1"))
+    rank = int(os.environ.get("RANK", "0"))
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    distributed = world > 1
+    primary = rank == 0
+    if distributed:
+        if not torch.cuda.is_available() or torch.cuda.device_count() <= local_rank:
+            parser.error("torchrun requires one visible CUDA GPU per process")
+        if args.init_from:
+            parser.error("distributed experiment starts from scratch; use only its own --resume")
+        torch.cuda.set_device(local_rank)
+        args.device = f"cuda:{local_rank}"
+        dist.init_process_group("nccl", timeout=timedelta(minutes=15))
     if min(args.steps, args.batch_frames, args.max_batch, args.save_every, args.log_every, args.crops, args.gan_ramp) < 1:
         parser.error("steps, batch limits and intervals must be positive")
     if args.keep_every < 0:
@@ -349,13 +396,15 @@ def main():
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    train = AnnotatedDataset(args.train, c, voiced_vowels=not args.recorded_voicing)
-    validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing)
+    train = AnnotatedDataset(args.train, c, voiced_vowels=not args.recorded_voicing, cache=not args.no_preload)
+    validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing, cache=not args.no_preload)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:
         raise ValueError("train and validation manifests come from different annotation runs")
     if args.output.exists() and any(args.output.iterdir()) and not args.resume:
         raise FileExistsError("output directory is not empty; use --resume or a new directory")
+    if distributed:
+        dist.barrier()
     pool = balanced_indices(train, args.subset) if args.subset else list(range(len(train)))
     validation_indices = balanced_indices(validation, args.validation_size)
     if not args.no_preload:
@@ -363,7 +412,7 @@ def main():
         validation.preload(validation_indices)
     system, critics = TrainingSystem(c).to(args.device), Discriminators().to(args.device)
     count = sum(p.numel() for p in system.model.parameters())
-    max_params = 5_000_000 if c.vocoder_type == "source_filter" else 15_000_000
+    max_params = args.max_inference_params
     if count > max_params:
         raise ValueError(f"inference parameter budget exceeded: {count:,}")
     optimizer = torch.optim.AdamW(system.parameters(), lr=args.learning_rate, betas=(0.8, 0.99), weight_decay=0.01)
@@ -380,6 +429,12 @@ def main():
     system.switched_excitation = args.switched_excitation
     recipe["weights"] = {**WEIGHTS, **{key: float(value) for key, value in args.weights.items()}}
     recipe["branched_from"] = None
+    recipe["parallel_world_size"] = world
+    recipe["parallel_algorithm"] = "sync-gradient-rank-mean-v1"
+    # Identical parameter initialization, independent stochastic training streams.
+    torch.manual_seed(args.seed + rank)
+    if distributed:
+        torch.cuda.manual_seed(args.seed + rank)
     step = 0
 
     def compatible(state, what, same_data=True):
@@ -401,9 +456,14 @@ def main():
         optimizer.load_state_dict(state["optimizer"])
         critic_optimizer.load_state_dict(state["critic_optimizer"])
         sampler.load_state(state["sampler"])
-        torch.set_rng_state(state["torch_rng"].cpu())
-        if str(args.device).startswith("cuda") and state["cuda_rng"] is not None:
-            torch.cuda.set_rng_state_all([x.cpu() for x in state["cuda_rng"]])
+        if distributed:
+            rng = state["rank_rng"][rank]
+            torch.set_rng_state(rng["cpu"].cpu())
+            torch.cuda.set_rng_state(rng["cuda"].cpu(), local_rank)
+        else:
+            torch.set_rng_state(state["torch_rng"].cpu())
+            if str(args.device).startswith("cuda") and state["cuda_rng"] is not None:
+                torch.cuda.set_rng_state_all([x.cpu() for x in state["cuda_rng"]])
         step = state["step"]
     elif args.init_from:
         state = torch.load(args.init_from, map_location=args.device, weights_only=True)
@@ -427,26 +487,43 @@ def main():
             recipe["branched_from"].update(frontend=state["frontend"], annotation=state["annotation"])
     if step >= args.steps:
         raise ValueError("checkpoint already reached requested total steps")
-    args.output.mkdir(parents=True, exist_ok=True)
-    (args.output / "config.json").write_text(json.dumps(c.to_dict(), indent=2) + "\n")
-    (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": train.annotation, "frontend": frontend_fingerprint(),
+    if primary:
+        args.output.mkdir(parents=True, exist_ok=True)
+    if distributed:
+        dist.barrier()
+    if primary:
+        (args.output / "config.json").write_text(json.dumps(c.to_dict(), indent=2) + "\n")
+        (args.output / "recipe.json").write_text(json.dumps({**recipe, "annotation": train.annotation, "frontend": frontend_fingerprint(),
                                                          "train_utterances": len(pool), "datasets": fingerprints}, indent=2) + "\n")
-    print(json.dumps({"inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
+        print(json.dumps({"world_size": world, "inference_parameters": count, "training_only_parameters": sum(p.numel() for p in system.mel_head.parameters())
                       + sum(p.numel() for p in critics.parameters()), "train_utterances": len(pool), "start_step": step,
                       "branched": bool(args.init_from), "resumed": bool(args.resume)}), flush=True)
     start = time.monotonic()
     system.train()
 
     def snapshot():
-        return {"format_version": CHECKPOINT_FORMAT, "config": c.to_dict(), "frontend": frontend_fingerprint(), "annotation": train.annotation,
+        rank_rng = None
+        if distributed:
+            rank_rng = [None] * world
+            dist.all_gather_object(rank_rng, {"cpu": torch.get_rng_state(), "cuda": torch.cuda.get_rng_state(local_rank)})
+        if not primary:
+            return None
+        return {"rank_rng": rank_rng,"format_version": CHECKPOINT_FORMAT, "config": c.to_dict(), "frontend": frontend_fingerprint(), "annotation": train.annotation,
                 "step": step, "datasets": fingerprints, "recipe": recipe, "system": system.state_dict(), "critics": critics.state_dict(),
                 "optimizer": optimizer.state_dict(), "critic_optimizer": critic_optimizer.state_dict(), "sampler": sampler.state(),
                 "torch_rng": torch.get_rng_state(), "cuda_rng": torch.cuda.get_rng_state_all() if str(args.device).startswith("cuda") else None}
     if args.keep_every and step == args.gan_start and not args.resume:
-        atomic_save(snapshot(), args.output / f"step-{step:08d}.pt")
+        state = snapshot()
+        if primary:
+            atomic_save(state, args.output / f"step-{step:08d}.pt")
+        if distributed:
+            dist.barrier()
     window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
     while step < args.steps:
-        batch = collate([train[pool[i]] for i in sampler.next()], args.device)
+        # Every rank advances the identical sampler by world batches; each
+        # processes only its own batch. Original sampling is with replacement.
+        indices = [sampler.next() for _ in range(world)][rank]
+        batch = collate([train[pool[i]] for i in indices], args.device)
         metrics = optimize_step(system, critics, optimizer, critic_optimizer, batch, step, recipe)
         step += 1
         for key, value in metrics.items():
@@ -455,30 +532,51 @@ def main():
         elapsed = time.monotonic() - start
         should_stop = (elapsed >= args.max_seconds or step == args.steps or time.time() >= deadline()
                        or (args.stop_file is not None and args.stop_file.exists()))
+        if distributed:
+            flag = torch.tensor(int(should_stop), device=args.device)
+            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
+            should_stop = bool(flag.item())
         retain = args.keep_every > 0 and (step == args.gan_start or step % args.keep_every == 0)
         save = step % args.save_every == 0 or should_stop or retain
         if step % args.log_every == 0 or save:
             if str(args.device).startswith("cuda"):
                 torch.cuda.synchronize()
             seconds = time.monotonic() - window_start
+            if distributed:
+                keys = sorted(window)
+                values = torch.tensor([window[k] for k in keys] + [seconds],
+                                      device=args.device, dtype=torch.float64)
+                dist.all_reduce(values[:-1], op=dist.ReduceOp.SUM)
+                dist.all_reduce(values[-1:], op=dist.ReduceOp.MAX)
+                vals = values.tolist()
+                seconds = vals[-1]
+                for key, value in zip(keys, vals):
+                    window[key] = value if key in ("frames", "utterances") else value / world
             record = {key: (value if key in ("frames", "utterances") else value / window_steps) for key, value in window.items()}
             record.update(step=step, elapsed_seconds=elapsed, steps_per_second=window_steps / max(seconds, 1e-9),
                           audio_seconds_per_second=window["frames"] * c.hop / c.sample_rate / max(seconds, 1e-9),
                           learning_rate=optimizer.param_groups[0]["lr"])
             if save:
-                record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
+                if primary:
+                    record.update(validate(system, validation, validation_indices, args.device, recipe["weights"]))
                 state = snapshot()
-                atomic_save(state, args.output / "last.pt")
-                export_model(system.model, args.output / "inference.pt", step, train.annotation,
-                             synthesis_settings(recipe))
-                if retain:
-                    atomic_save(state, args.output / f"step-{step:08d}.pt")
-            with (args.output / "metrics.jsonl").open("a") as stream:
-                stream.write(json.dumps(record) + "\n")
-            print(json.dumps(record), flush=True)
+                if primary:
+                    atomic_save(state, args.output / "last.pt")
+                    export_model(system.model, args.output / "inference.pt", step, train.annotation,
+                                 synthesis_settings(recipe))
+                    if retain:
+                        atomic_save(state, args.output / f"step-{step:08d}.pt")
+                if distributed:
+                    dist.barrier()
+            if primary:
+                with (args.output / "metrics.jsonl").open("a") as stream:
+                    stream.write(json.dumps(record) + "\n")
+                print(json.dumps(record), flush=True)
             window, window_steps, window_start = defaultdict(float), 0, time.monotonic()
         if should_stop:
             break
+    if distributed:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
