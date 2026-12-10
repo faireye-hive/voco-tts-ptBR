@@ -5,6 +5,7 @@ import json
 import math
 import os
 import time
+import subprocess
 from pathlib import Path
 from datetime import timedelta
 import torch
@@ -142,6 +143,28 @@ def load_model(path, kind, model, c):
         raise ValueError(f"Incompatible {kind} checkpoint")
     model.load_state_dict(state["model"])
 
+LEGACY_REF = "ad1aa90a7c7f1fee9b4306ff1e76042785d10d59"
+
+def check_resume_recipe(old, current, allow_legacy=False):
+    if old == current:
+        return False
+    if not allow_legacy:
+        raise ValueError("Resume recipe mismatch; explicit --migrate-v1 required for legacy")
+    # Only the verified original revision may migrate. All data, batch,
+    # schedule, model configuration and unchanged source hashes must match.
+    legacy = dict(current)
+    legacy.pop("critic_amp")
+    legacy.pop("fused_adamw")
+    hashes = dict(current["code_hashes"])
+    root = Path(__file__).resolve().parents[2]
+    for name in ("train_modular.py", "losses.py"):
+        raw = subprocess.check_output(["git", "show", f"{LEGACY_REF}:src/tiny_broca/{name}"], cwd=root)
+        hashes[name] = hashlib.sha256(raw).hexdigest()
+    legacy["code_hashes"] = hashes
+    if old != legacy:
+        raise ValueError("Checkpoint is not the verified v1 recipe; refusing unsafe migration")
+    return True
+
 def main():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stage",choices=["vocoder","acoustic","finetune"],required=True)
@@ -163,6 +186,10 @@ def main():
     p.add_argument("--stop-file",type=Path)
     p.add_argument("--seed",type=int,default=20261210)
     p.add_argument("--amp",action="store_true")
+    p.add_argument("--critic-amp",action="store_true")
+    p.add_argument("--fused-adamw",action="store_true")
+    p.add_argument("--migrate-v1",action="store_true")
+    p.add_argument("--benchmark",action="store_true",help="Print timed benchmark; use a separate output directory")
     p.add_argument("--acoustic",type=Path)
     p.add_argument("--vocoder",type=Path)
     p.add_argument("--resume",action="store_true")
@@ -215,14 +242,17 @@ def main():
         kwargs={"device_ids":[local]} if cuda else {}
         model=DDP(model,**kwargs,broadcast_buffers=False,gradient_as_bucket_view=True)
         if critic is not None: critic=DDP(critic,**kwargs,broadcast_buffers=False,gradient_as_bucket_view=True)
-    opt=torch.optim.AdamW(model.parameters(),lr=args.lr,betas=(.8,.99))
-    dopt=torch.optim.AdamW(critic.parameters(),lr=args.lr,betas=(.8,.99)) if critic is not None else None
+    fused=args.fused_adamw and cuda
+    opt=torch.optim.AdamW(model.parameters(),lr=args.lr,betas=(.8,.99),fused=fused)
+    dopt=torch.optim.AdamW(critic.parameters(),lr=args.lr,betas=(.8,.99),fused=fused) if critic is not None else None
     amp=args.amp and cuda
+    critic_amp=args.critic_amp and cuda
     scaler=torch.amp.GradScaler("cuda",enabled=amp)
     ds_scaler=torch.amp.GradScaler("cuda",enabled=amp)
     keys=("stage","batch","segment","context","lr","schedule_steps","warmup","gan_start","teacher_hold","teacher_ramp","seed","amp")
     recipe={k:getattr(args,k) for k in keys}
-    recipe.update(world=world,cache_hashes=ready["hashes"],config=c.to_dict(),
+    recipe.update(critic_amp=args.critic_amp,fused_adamw=args.fused_adamw,
+                  world=world,cache_hashes=ready["hashes"],config=c.to_dict(),
                   code_hashes={name:file_hash(Path(__file__).with_name(name)) for name in
                                ("modular.py","train_modular.py","model.py","data.py","losses.py","config.py")},
                   acoustic_hash=file_hash(args.acoustic) if args.acoustic else None,
@@ -233,7 +263,10 @@ def main():
     step=0
     if args.resume:
         state=torch.load(out/"last.pt",map_location="cpu",weights_only=True)
-        if state["format"]!=FORMAT or state["recipe"]!=recipe: raise ValueError("Resume recipe mismatch")
+        if state["format"]!=FORMAT or state["kind"]!=kind: raise ValueError("Resume format mismatch")
+        migrated=check_resume_recipe(state["recipe"],recipe,args.migrate_v1)
+        if migrated and primary:
+            print("Verified v1 migration: restoring all model and optimizer states",flush=True)
         unwrap(model).load_state_dict(state["model"])
         opt.load_state_dict(state["optimizer"])
         scaler.load_state_dict(state["scaler"])
@@ -246,12 +279,16 @@ def main():
         raise FileExistsError("Use --resume or a new output directory")
     if primary:
         print(json.dumps({"stage":args.stage,"world_size":world,"parameters":count_parameters(unwrap(model)),
-                          "train":len(train),"validation":len(valid),"step":step,"amp":amp}),flush=True)
+                          "train":len(train),"validation":len(valid),"step":step,"amp":amp,"critic_amp":critic_amp,"fused_adamw":fused}),flush=True)
     sampler=StepBatches(len(train),args.batch,rank,world,args.seed,step,args.steps)
     loader=DataLoader(train,batch_sampler=sampler,num_workers=args.workers,pin_memory=cuda,
                       collate_fn=collate_fn,persistent_workers=args.workers>0,
                       multiprocessing_context="spawn" if args.workers else None)
     start=time.monotonic()
+    initial_step=step
+    window_start=start
+    window_step=step
+    bench_start=None
     def update(loss, optimizer, module, scale):
         scale.scale(loss).backward()
         scale.unscale_(optimizer)
@@ -262,6 +299,11 @@ def main():
         torch.manual_seed(args.seed+step*world+rank)
         if cuda: torch.cuda.manual_seed(args.seed+step*world+rank)
         batch=move(batch,device)
+        if args.benchmark and step==initial_step+10:
+            if cuda: torch.cuda.synchronize(device)
+            if world>1: dist.barrier()
+            bench_start=time.monotonic()
+        dl=adv=fm=None
         warm=min(1.,(step+1)/max(1,args.warmup))
         progress=min(1.,max(0.,(step-args.warmup)/max(1,args.schedule_steps-args.warmup)))
         lr=args.lr*warm*(.1+.9*(1+math.cos(math.pi*progress))/2)
@@ -285,7 +327,8 @@ def main():
             if step>=args.gan_start:
                 dopt.zero_grad(set_to_none=True)
                 # One DDP forward for both real and fake, then one backward.
-                scores=critic(torch.cat((real,fake.detach()),0).float())
+                with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=critic_amp):
+                    scores=critic(torch.cat((real,fake.detach()),0).float())
                 n=len(real)
                 r=[(v[:n],[f[:n] for f in fs]) for v,fs in scores]
                 f=[(v[n:],[f[n:] for f in fs]) for v,fs in scores]
@@ -294,8 +337,13 @@ def main():
                 raw=unwrap(critic)
                 raw.requires_grad_(False)
                 try:
-                    with torch.no_grad(): target=raw(real.float())
-                    adv,fm=generator_gan_loss(target,raw(fake.float()))
+                    # Recompute real features after the discriminator update.
+                    # Do not reuse stale pre-update features. Disable weight cache
+                    # across no_grad/grad forwards and parameter updates.
+                    with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=critic_amp,cache_enabled=False):
+                        with torch.no_grad(): target=raw(real.float())
+                        predicted=raw(fake.float())
+                    adv,fm=generator_gan_loss(target,predicted)
                     ramp=min(1.,(step-args.gan_start+1)/1000)
                     loss=loss+ramp*(adv+10*fm)
                     update(loss,opt,model,scaler)
@@ -310,11 +358,26 @@ def main():
         if world>1: dist.all_reduce(flag,op=dist.ReduceOp.MAX)
         stop=bool(flag.item())
         if step%50==0 or step%args.save_every==0 or stop:
-            metrics=torch.stack((loss.detach().float(),mel_loss.detach().float()))
+            metrics=torch.stack([loss.detach().float(),mel_loss.detach().float()]+[x.detach().float() for x in (dl,adv,fm) if x is not None])
             if world>1: dist.all_reduce(metrics); metrics/=world
+            if cuda: torch.cuda.synchronize(device)
+            now=time.monotonic()
             if primary:
-                print(json.dumps({"step":step,"loss":float(metrics[0]),"mel":float(metrics[1]),"lr":lr,
-                                  "elapsed":time.monotonic()-start}),flush=True)
+                rate=(step-window_step)/max(now-window_start,1e-6)
+                record={"step":step,"loss":float(metrics[0]),"mel":float(metrics[1]),"lr":lr,
+                        "elapsed":now-start,"steps_per_second":rate,"eta_hours":(args.steps-step)/max(rate,1e-6)/3600,
+                        "generator_scale":scaler.get_scale(),"critic_scale":ds_scaler.get_scale()}
+                if dl is not None: record.update(discriminator=float(metrics[2]),adversarial=float(metrics[3]),feature_matching=float(metrics[4]))
+                if cuda: record["peak_vram_gib"]=torch.cuda.max_memory_allocated(device)/1024**3
+                print(json.dumps(record),flush=True)
+            window_step,window_start=step,now
+        if args.benchmark and stop and bench_start is not None:
+            if cuda: torch.cuda.synchronize(device)
+            if world>1: dist.barrier()
+            if primary:
+                duration=time.monotonic()-bench_start
+                print(json.dumps({"benchmark_steps":step-initial_step-10,"benchmark_seconds":duration,
+                                  "benchmark_steps_per_second":(step-initial_step-10)/max(duration,1e-6)}),flush=True)
         if step%args.save_every==0 or stop:
             if primary:
                 raw=unwrap(model)
