@@ -123,13 +123,13 @@ def acoustic_loss(model, batch, c, probability):
     m = masked_mean((mel-batch["mel"]).abs().mean(-1)/c.mel_scale,fm)
     return dur+pau+2*pitch+2*spread+v+energy+5*m, m
 
-def predicted_crops(acoustic, batch, c, size, context):
+def predicted_crops(acoustic, batch, c, size, context, deterministic=False):
     with torch.no_grad():
         mel,p,_,_,_ = acoustic(batch,0.)
         pitch = acoustic.hard_prosody(p)[...,:2]
         items = []
         for i,t in enumerate(batch["frame_lengths"].tolist()):
-            start = int(torch.randint(t-size+1,(1,),device=mel.device))
+            start = (t-size)//2 if deterministic else int(torch.randint(t-size+1,(1,),device=mel.device))
             items.append(crop(mel[i],pitch[i],batch["wave"][i],t,start,size,context,c.hop))
     return tuple(torch.stack(x) for x in zip(*items))
 
@@ -223,6 +223,8 @@ def main():
     keys=("stage","batch","segment","context","lr","schedule_steps","warmup","gan_start","teacher_hold","teacher_ramp","seed","amp")
     recipe={k:getattr(args,k) for k in keys}
     recipe.update(world=world,cache_hashes=ready["hashes"],config=c.to_dict(),
+                  code_hashes={name:file_hash(Path(__file__).with_name(name)) for name in
+                               ("modular.py","train_modular.py","model.py","data.py","losses.py","config.py")},
                   acoustic_hash=file_hash(args.acoustic) if args.acoustic else None,
                   vocoder_hash=file_hash(args.vocoder) if args.vocoder else None)
     out=args.output
@@ -323,7 +325,7 @@ def main():
                     if kind=="acoustic":
                         _,v=acoustic_loss(raw,vb,c,0.)
                     else:
-                        vm,vp,vr=predicted_crops(frozen,vb,c,args.segment,args.context) if frozen is not None else vb
+                        vm,vp,vr=predicted_crops(frozen,vb,c,args.segment,args.context,deterministic=True) if frozen is not None else vb
                         vw=raw(vm,vp)[:,args.context*c.hop:(args.context+args.segment)*c.hop]
                         _,v=spectral(vw,vr,torch.full((len(vr),),vr.shape[-1],device=device,dtype=torch.long))
                     print(json.dumps({"step":step,"validation_mel":float(v)}),flush=True)
