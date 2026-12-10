@@ -15,9 +15,15 @@ from torch.nn.parallel import DistributedDataParallel as DDP
 from torch.utils.data import Dataset, DataLoader
 from .modular import Acoustic, MelVocoder, FORMAT, config_from_cache, count_parameters
 from .data import AnnotatedDataset, collate, continuous_pitch
-from .losses import Discriminators, SpectralLoss, discriminator_loss, generator_gan_loss, masked_mean
+from .losses import Discriminators, SpectralLoss, magnitude, discriminator_loss, generator_gan_loss, masked_mean
 from .train import atomic_save, check_leakage, masked_std
 from .journal import file_hash
+
+class PowerSpectralLoss(SpectralLoss):
+    def log_mel(self, wave):
+        fft, hop, _ = self.mel
+        mag = magnitude(wave, fft, hop, getattr(self, f"window_{fft}"))
+        return (self.filters @ mag.square()).clamp_min(1e-5).log()
 
 def read_rows(path):
     return [json.loads(x) for x in path.read_text().split("\n") if x.strip()]
@@ -154,6 +160,7 @@ def main():
     p.add_argument("--teacher-ramp",type=int,default=7000)
     p.add_argument("--save-every",type=int,default=1000)
     p.add_argument("--max-seconds",type=float,default=36000)
+    p.add_argument("--stop-file",type=Path)
     p.add_argument("--seed",type=int,default=20261210)
     p.add_argument("--amp",action="store_true")
     p.add_argument("--acoustic",type=Path)
@@ -171,6 +178,10 @@ def main():
     torch.manual_seed(args.seed)
     torch.set_num_threads(2)
     ready=json.loads((args.cache/"ready.json").read_text())
+    if args.stage != "vocoder":
+        from .text import frontend_fingerprint
+        if ready["identity"]["frontend"] != frontend_fingerprint():
+            raise ValueError("Cached phonemes require matching Portuguese frontend")
     c=config_from_cache(ready["identity"]["config"])
     feat,ann=args.cache/"features",args.cache/"annotations"
     use_acoustic=args.stage!="vocoder"
@@ -193,7 +204,7 @@ def main():
     kind="acoustic" if args.stage=="acoustic" else "vocoder"
     model=(Acoustic(c) if kind=="acoustic" else MelVocoder(c)).to(device)
     critic=Discriminators().to(device) if kind=="vocoder" else None
-    spectral=SpectralLoss(c.sample_rate).to(device) if critic is not None else None
+    spectral=PowerSpectralLoss(c.sample_rate).to(device) if critic is not None else None
     frozen=None
     if args.stage=="finetune":
         if not args.acoustic or not args.vocoder: p.error("finetune requires both pretrained modules")
@@ -236,7 +247,8 @@ def main():
                           "train":len(train),"validation":len(valid),"step":step,"amp":amp}),flush=True)
     sampler=StepBatches(len(train),args.batch,rank,world,args.seed,step,args.steps)
     loader=DataLoader(train,batch_sampler=sampler,num_workers=args.workers,pin_memory=cuda,
-                      collate_fn=collate_fn,persistent_workers=args.workers>0)
+                      collate_fn=collate_fn,persistent_workers=args.workers>0,
+                      multiprocessing_context="spawn" if args.workers else None)
     start=time.monotonic()
     def update(loss, optimizer, module, scale):
         scale.scale(loss).backward()
@@ -290,7 +302,8 @@ def main():
                 update(loss,opt,model,scaler)
         if kind=="acoustic": update(loss,opt,model,scaler)
         step+=1
-        stop=(step>=args.steps or time.monotonic()-start>=args.max_seconds)
+        stop=(step>=args.steps or time.monotonic()-start>=args.max_seconds or
+              (args.stop_file is not None and args.stop_file.exists()))
         flag=torch.tensor(int(stop),device=device)
         if world>1: dist.all_reduce(flag,op=dist.ReduceOp.MAX)
         stop=bool(flag.item())
