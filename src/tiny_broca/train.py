@@ -308,6 +308,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--train", type=Path, required=True, help="Annotation manifest (train.jsonl)")
     parser.add_argument("--validation", type=Path, required=True)
+    parser.add_argument("--acoustic-root", type=Path, help="Relocated validated cache features; does not rewrite annotations")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--device", default="cuda")
@@ -396,8 +397,8 @@ def main():
     torch.manual_seed(args.seed)
     torch.backends.cuda.matmul.allow_tf32 = True
     torch.backends.cudnn.allow_tf32 = True
-    train = AnnotatedDataset(args.train, c, voiced_vowels=not args.recorded_voicing, cache=not args.no_preload)
-    validation = AnnotatedDataset(args.validation, c, voiced_vowels=not args.recorded_voicing, cache=not args.no_preload)
+    train = AnnotatedDataset(args.train, c, acoustic_root=args.acoustic_root, voiced_vowels=not args.recorded_voicing, cache=not args.no_preload)
+    validation = AnnotatedDataset(args.validation, c, acoustic_root=args.acoustic_root, voiced_vowels=not args.recorded_voicing, cache=not args.no_preload)
     check_leakage(train, validation)
     if train.annotation != validation.annotation:
         raise ValueError("train and validation manifests come from different annotation runs")
@@ -434,6 +435,9 @@ def main():
     # Identical parameter initialization, independent stochastic training streams.
     torch.manual_seed(args.seed + rank)
     if distributed:
+        with torch.no_grad():
+            for p in list(system.parameters()) + list(critics.parameters()):
+                dist.broadcast(p, src=0)
         torch.cuda.manual_seed(args.seed + rank)
     step = 0
 
