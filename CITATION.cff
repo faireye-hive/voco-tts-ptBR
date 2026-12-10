@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "If you use tiny-broca, please cite it as below."
+title: "tiny-broca: a 4.5M-parameter two-voice Brazilian Portuguese text-to-speech model"
+authors:
+  - name: brenorb
+    affiliation: "https://github.com/brenorb"
+year: 2026
+license: Apache-2.0
+url: "https://huggingface.co/brenorb/tiny-broca"

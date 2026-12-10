@@ -1,0 +1,6 @@
+{
+  "speakers": ["M1"],
+  "vocoder_type": "vocos",
+  "vocos_channels": 256,
+  "vocos_layers": 4
+}

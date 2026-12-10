@@ -1,0 +1,14 @@
+Voco TTS PT-BR
+
+Este projeto inclui código adaptado de tiny-broca, de brenorb
+(https://github.com/brenorb/tiny-broca), baseado em tiny-voca,
+de Muhammed Nazeem (https://github.com/n4ze3m/tiny-voca).
+
+As adaptações locais incluem o carregamento de checkpoints de treino e
+inferência, suporte a vocoders adicionais, scripts de treino M1 e ferramentas
+para comparar o ruído e a excitação do filtro de fonte.
+
+Referência do gerador usado pelo vocoder neural experimental:
+https://huggingface.co/oddadmix/tiny-voca-neural-egyptian-code-switching
+
+A licença Apache 2.0 está em LICENSE.
