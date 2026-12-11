@@ -7,6 +7,7 @@ from tiny_broca.modular import MelVocoder
 
 class V33Tests(unittest.TestCase):
     def setUp(self):
+        torch.set_num_threads(2)
         torch.manual_seed(42)
         self.c=SimpleNamespace(sample_rate=24000,hop=256,n_fft=1024,
                                n_mels=80,mel_mean=-7.,mel_scale=5.)
@@ -29,6 +30,7 @@ class V33Tests(unittest.TestCase):
         real=torch.zeros(1,2048)
         fake=real.clone()
         fake[0,1000]=1.1
+        fake[0,1004]=.5  # non-flat spectrum; a single impulse alone has flat magnitude
         fake.requires_grad_(True)
         metrics=ArtifactLoss(self.c)(fake,real)
         for name in ("peak","overshoot","energy","high","contrast"):
