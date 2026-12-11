@@ -65,9 +65,10 @@ class RawDataset(Dataset):
         return crop(a["mel"], pitch, a["wave"], t, start, self.size, self.context, self.c.hop)
 
 class AnnotationView(Dataset):
-    def __init__(self, base, minimum=1, speaker="M1"):
+    def __init__(self, base, minimum=1, speaker="M1", excluded=()):
         self.base = base
-        self.ids = [i for i,r in enumerate(base.rows) if r["frames"] >= minimum and r["speaker"] == speaker]
+        excluded=set(excluded)
+        self.ids = [i for i,r in enumerate(base.rows) if r["frames"] >= minimum and r["speaker"] == speaker and str(r["id"]) not in excluded]
         if not self.ids:
             raise ValueError("No selected annotated utterances")
     def __len__(self):
@@ -331,6 +332,7 @@ def main():
     p.add_argument("--gradient-check-every",type=int,default=500)
     p.add_argument("--outlier-window",type=int,default=256)
     p.add_argument("--max-consecutive-skips",type=int,default=3)
+    p.add_argument("--quality-filter",type=Path,help="Explicit reviewed training IDs; validation is never filtered")
     args=p.parse_args()
     if not 0<=args.max_retries<=4 or args.gradient_check_every<1 or args.outlier_window<64 or args.max_consecutive_skips<1:
         p.error("Invalid training guard configuration")
@@ -382,7 +384,22 @@ def main():
         check_leakage(tr,va)
         if tr.annotation!=va.annotation: raise ValueError("Annotation mismatch")
         minimum=args.segment
-        train,valid=AnnotationView(tr,minimum),AnnotationView(va,minimum)
+        excluded=set()
+        if args.quality_filter:
+            quality=json.loads(args.quality_filter.read_text(encoding="utf-8"))
+            if quality.get("train_manifest_sha256")!=file_hash(ann/"train.jsonl"):
+                raise ValueError("Quality filter belongs to a different training manifest")
+            ids=quality.get("rejected_ids")
+            if not isinstance(ids,list) or not all(isinstance(x,str) for x in ids) or len(set(ids))!=len(ids):
+                raise ValueError("Expected unique rejected_ids strings")
+            excluded=set(ids)
+            known={str(r["id"]) for r in tr.rows if r["speaker"]=="M1"}
+            if excluded-known: raise ValueError(f"Unknown training IDs: {sorted(excluded-known)}")
+        train,valid=AnnotationView(tr,minimum,excluded=excluded),AnnotationView(va,minimum)
+        if primary:
+            print(json.dumps({"quality_rejected_ids":len(excluded),
+                "quality_removed_eligible":len(AnnotationView(tr,minimum))-len(train),
+                "quality_validation_unchanged":True}),flush=True)
         collate_fn=acoustic_collate
     else:
         train,valid=[RawDataset(feat,s,c,args.segment,args.context) for s in ("train","validation")]
@@ -415,7 +432,8 @@ def main():
     ds_scaler=torch.amp.GradScaler("cuda",enabled=amp)
     keys=("stage","batch","segment","context","lr","schedule_steps","warmup","gan_start","teacher_hold","teacher_ramp","seed","amp")
     recipe={k:getattr(args,k) for k in keys}
-    recipe.update(max_retries=args.max_retries,gradient_check_every=args.gradient_check_every,
+    recipe.update(quality_filter_hash=file_hash(args.quality_filter) if args.quality_filter else None,
+                  max_retries=args.max_retries,gradient_check_every=args.gradient_check_every,
                   outlier_window=args.outlier_window,max_consecutive_skips=args.max_consecutive_skips,
                   audio_stft_weight=args.audio_stft_weight,audio_mel_weight=args.audio_mel_weight,
                   contrast_weight=args.contrast_weight,audio_ramp=args.audio_ramp,
