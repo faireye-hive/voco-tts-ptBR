@@ -1,0 +1,50 @@
+import unittest
+from types import SimpleNamespace
+
+import torch
+from tiny_broca.modular import MelVocoder
+from tiny_broca.train_modular_v3 import (
+    PowerSpectralLoss, guided_audio_loss, local_contrast_loss,
+)
+
+
+class GuidedAudioTests(unittest.TestCase):
+    def test_frozen_vocoder_passes_gradients_to_mel(self):
+        torch.manual_seed(7)
+        c = SimpleNamespace(n_mels=80, n_fft=1024, hop=256,
+                            sample_rate=24000, mel_mean=-7., mel_scale=5.)
+        voc = MelVocoder(c, dim=16, layers=2, mult=2).eval().requires_grad_(False)
+        spectral = PowerSpectralLoss(c.sample_rate)
+        mel = (torch.randn(1, 24, 80) - 7.).requires_grad_()
+        pitch = torch.zeros(1, 24, 2, requires_grad=True)
+        batch = {"frame_lengths": torch.tensor([24]),
+                 "wave": torch.randn(1, 24*c.hop)*.05}
+        original = {k: v.clone() for k,v in voc.state_dict().items()}
+        stft, am = guided_audio_loss(voc, spectral, mel, pitch, batch, c, 16, 32, True)
+        loss = .25*stft + .5*am
+        self.assertTrue(torch.isfinite(loss))
+        loss.backward()
+        self.assertTrue(torch.isfinite(mel.grad).all())
+        self.assertGreater(mel.grad.abs().sum().item(), 0.)
+        self.assertIsNone(pitch.grad)
+        self.assertTrue(all(p.grad is None for p in voc.parameters()))
+        for k,v in voc.state_dict().items():
+            torch.testing.assert_close(v, original[k])
+
+    def test_contrast_ignores_padding(self):
+        a = torch.randn(1, 6, 80, requires_grad=True)
+        b = torch.randn_like(a)
+        mask = torch.tensor([[True,True,True,False,False,False]])
+        x = local_contrast_loss(a,b,mask,5.)
+        y = local_contrast_loss(a[:,:3],b[:,:3],mask[:,:3],5.)
+        torch.testing.assert_close(x,y)
+        x.backward()
+        self.assertEqual(a.grad[:,3:].abs().sum().item(),0.)
+
+    def test_contrast_matches_identical(self):
+        x = torch.randn(2,4,80)
+        self.assertEqual(local_contrast_loss(x,x,torch.ones(2,4,dtype=torch.bool),5.).item(),0.)
+
+
+if __name__ == "__main__":
+    unittest.main()
