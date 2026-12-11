@@ -5,6 +5,7 @@ import torch
 from tiny_broca.modular import MelVocoder
 from tiny_broca.train_modular_v3 import (
     PowerSpectralLoss, guided_audio_loss, local_contrast_loss, crop,
+    safe_update, outlier_threshold,
 )
 
 
@@ -43,6 +44,42 @@ class GuidedAudioTests(unittest.TestCase):
             torch.testing.assert_close(p[context:context+size],pitch[start:start+size])
             torch.testing.assert_close(w,wave[start*hop:(start+size)*hop])
             self.assertEqual(w.numel(),size*hop)
+
+    def test_invalid_gradient_does_not_change_weights(self):
+        model=torch.nn.Linear(2,1,bias=False)
+        opt=torch.optim.AdamW(model.parameters(),lr=.01)
+        scaler=torch.amp.GradScaler("cuda",enabled=False)
+        before=model.weight.detach().clone()
+        # finite forward, deliberately invalid backward
+        out=model(torch.ones(1,2))
+        out.register_hook(lambda g: g*float("inf"))
+        norm,ok=safe_update(out.sum(),opt,model,scaler,torch.device("cpu"))
+        self.assertFalse(ok)
+        self.assertFalse(torch.isfinite(norm))
+        torch.testing.assert_close(model.weight,before)
+        self.assertEqual(len(opt.state),0)
+        # Retry same sample with healthy backward.
+        norm,ok=safe_update(model(torch.ones(1,2)).sum(),opt,model,scaler,torch.device("cpu"))
+        self.assertTrue(ok)
+        self.assertTrue(torch.isfinite(norm))
+        self.assertFalse(torch.equal(model.weight,before))
+
+    def test_high_finite_gradient_is_not_discarded(self):
+        model=torch.nn.Linear(2,1,bias=False)
+        opt=torch.optim.AdamW(model.parameters(),lr=.01)
+        scaler=torch.amp.GradScaler("cuda",enabled=False)
+        before=model.weight.detach().clone()
+        norm,ok=safe_update(10000*model(torch.ones(1,2)).sum(),opt,model,scaler,torch.device("cpu"))
+        self.assertTrue(ok)
+        self.assertGreater(norm.item(),10.)
+        self.assertLessEqual(model.weight.grad.norm().item(),10.001)
+        self.assertFalse(torch.equal(model.weight,before))
+
+    def test_rolling_outlier_threshold(self):
+        self.assertIsNone(outlier_threshold([1.]*63))
+        self.assertEqual(outlier_threshold([1.]*64),2.)
+        self.assertEqual(outlier_threshold([1.]*63+[100.]),2.)
+        self.assertGreater(outlier_threshold([1.,3.]*32),4.)
 
     def test_contrast_ignores_padding(self):
         a = torch.randn(1, 6, 80, requires_grad=True)
