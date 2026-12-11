@@ -6,6 +6,8 @@ import math
 import os
 import time
 import subprocess
+import statistics
+from collections import deque
 from pathlib import Path
 from datetime import timedelta
 import torch
@@ -71,7 +73,11 @@ class AnnotationView(Dataset):
     def __len__(self):
         return len(self.ids)
     def __getitem__(self, item):
-        return self.base[self.ids[item[0]]]
+        index=self.ids[item[0]]
+        sample=dict(self.base[index])
+        row=self.base.rows[index]
+        sample["sample_info"]={"id":str(row["id"]),"text":str(row.get("text","")),"frames":int(row["frames"])}
+        return sample
 
 class StepBatches:
     """Independent ranks and deterministic resume without duplicated worker RNG state."""
@@ -96,11 +102,13 @@ class StepBatches:
         return self.end-self.start
 
 def acoustic_collate(items):
-    return collate(items, "cpu")
+    batch=collate(items, "cpu")
+    batch["sample_info"]=[x["sample_info"] for x in items]
+    return batch
 
 def move(batch, device):
     if isinstance(batch,dict):
-        return {k:v.to(device, non_blocking=True) for k,v in batch.items()}
+        return {k:v.to(device, non_blocking=True) if torch.is_tensor(v) else v for k,v in batch.items()}
     return [x.to(device,non_blocking=True) for x in batch]
 
 def enhanced_mel_loss(mel, target, mask, scale):
@@ -195,7 +203,46 @@ def guided_loss(model, vocoder, spectral, batch, c, args, weights, ramp=1., dete
                               "audio_to_acoustic_gradient_ratio":float(norm/refnorm.clamp_min(1e-12)),
                               "gradient_ratio_at_current_ramp":float(ramp*norm/refnorm.clamp_min(1e-12))}),flush=True)
     total=base+ramp*(audio_objective+args.contrast_weight*contrast)
-    return total,parts,torch.stack((stft,audio_mel,contrast))
+    per_sample=((mel.detach().float()-batch["mel"].float()).abs().mean(-1)*fm).sum(1)/fm.sum(1).clamp_min(1)
+    return total,parts,torch.stack((stft,audio_mel,contrast)),per_sample
+
+
+def outlier_threshold(history, minimum=64, factor=2., mad_factor=6.):
+    """Robust threshold computed on earlier samples, never the current batch."""
+    if len(history)<minimum: return None
+    median=statistics.median(history)
+    mad=statistics.median(abs(x-median) for x in history)
+    return max(factor*median,median+mad_factor*1.4826*mad,1e-6)
+
+
+def append_event(path, event):
+    with path.open("a",encoding="utf-8") as f:
+        f.write(json.dumps(event,ensure_ascii=False,allow_nan=False)+"\n")
+
+
+def global_any(flag, device):
+    value=torch.tensor(int(bool(flag)),device=device,dtype=torch.int32)
+    if dist.is_initialized(): dist.all_reduce(value,op=dist.ReduceOp.MAX)
+    return bool(value.item())
+
+
+def safe_update(loss, optimizer, module, scaler, device, grad_clip=10.):
+    """All ranks finish backward and agree before any optimizer mutation."""
+    scaler.scale(loss).backward()
+    scaler.unscale_(optimizer)
+    norm=nn.utils.clip_grad_norm_(module.parameters(),grad_clip,error_if_nonfinite=False)
+    bad=global_any(not bool(torch.isfinite(norm)),device)
+    if bad:
+        # unscale_ has already recorded overflow. Explicit backoff also handles
+        # overflow in the aggregate norm even if individual entries were finite.
+        if scaler.is_enabled():
+            scaler.update(new_scale=max(scaler.get_scale()*.5,1e-8))
+        optimizer.zero_grad(set_to_none=True)
+        return norm,False
+    scaler.step(optimizer)
+    scaler.update()
+    return norm,True
+
 
 
 def predicted_crops(acoustic, batch, c, size, context, deterministic=False):
@@ -280,7 +327,13 @@ def main():
     p.add_argument("--audio-ramp",type=int,default=500)
     p.add_argument("--verify-guidance",action="store_true",
                    help="Check gradient of audio losses with respect to mel on first batch")
+    p.add_argument("--max-retries",type=int,default=2)
+    p.add_argument("--gradient-check-every",type=int,default=500)
+    p.add_argument("--outlier-window",type=int,default=256)
+    p.add_argument("--max-consecutive-skips",type=int,default=3)
     args=p.parse_args()
+    if not 0<=args.max_retries<=4 or args.gradient_check_every<1 or args.outlier_window<64 or args.max_consecutive_skips<1:
+        p.error("Invalid training guard configuration")
     if not args.vocoder or not args.init_acoustic:
         p.error("V3 requires --init-acoustic and --vocoder")
     if args.context<32 or args.segment<16 or args.audio_ramp<1:
@@ -362,7 +415,9 @@ def main():
     ds_scaler=torch.amp.GradScaler("cuda",enabled=amp)
     keys=("stage","batch","segment","context","lr","schedule_steps","warmup","gan_start","teacher_hold","teacher_ramp","seed","amp")
     recipe={k:getattr(args,k) for k in keys}
-    recipe.update(audio_stft_weight=args.audio_stft_weight,audio_mel_weight=args.audio_mel_weight,
+    recipe.update(max_retries=args.max_retries,gradient_check_every=args.gradient_check_every,
+                  outlier_window=args.outlier_window,max_consecutive_skips=args.max_consecutive_skips,
+                  audio_stft_weight=args.audio_stft_weight,audio_mel_weight=args.audio_mel_weight,
                   contrast_weight=args.contrast_weight,audio_ramp=args.audio_ramp,
                   mel_weights=list(weights),validation_samples=args.validation_samples,
                   init_acoustic_hash=file_hash(args.init_acoustic) if args.init_acoustic else None,
@@ -376,6 +431,7 @@ def main():
     if primary: out.mkdir(parents=True,exist_ok=True)
     if world>1: dist.barrier()
     step=0
+    guard={"updates":0,"skipped":0,"retries":0,"fp32_recoveries":0,"consecutive_skips":0,"history":[],"best":{}}
     if args.resume:
         state=torch.load(out/"last.pt",map_location="cpu",weights_only=True)
         if state["format"]!=FORMAT or state["kind"]!=kind: raise ValueError("Resume format mismatch")
@@ -402,6 +458,7 @@ def main():
                     if torch.is_tensor(counter):
                         optimizer.state[parameter]["step"]=counter.to(parameter.device if fused else "cpu")
         step=int(state["step"])
+        guard=state["guard"]
     elif (out/"last.pt").exists():
         raise FileExistsError("Use --resume or a new output directory")
     if primary:
@@ -443,94 +500,106 @@ def main():
         report["validation_audio_mel_gap"]=float(mean[5]-mean[7])
         print(json.dumps(report),flush=True)
         raw.train()
+        return report
+
+    def portable_state(at_step):
+        return {"format":FORMAT,"kind":kind,"config":c.to_dict(),"step":at_step,
+                "model":unwrap(model).state_dict()}
+
+    def save_best(report,at_step):
+        # Metrics are fixed across the run; the combined score uses the
+        # configured audio weights, not the changing training ramp.
+        scores={"audio_stft":report["validation_audio_stft"],
+                "audio_mel":report["validation_audio_mel"],
+                "combined":args.audio_stft_weight*report["validation_audio_stft"]+
+                           args.audio_mel_weight*report["validation_audio_mel"]}
+        for name,value in scores.items():
+            old=guard["best"].get(name)
+            if old is None or value<old["score"]:
+                guard["best"][name]={"score":value,"step":at_step}
+                atomic_save(portable_state(at_step),out/f"best_{name}.pt")
+                print(json.dumps({"best":name,"step":at_step,"score":value}),flush=True)
+
     if step==0:
-        if primary: validate_acoustic(0)
+        if primary: save_best(validate_acoustic(0),0)
         if world>1: dist.barrier()
     start=time.monotonic()
     initial_step=step
     window_start=start
     window_step=step
     bench_start=None
-    updates=0
-    skipped=0
+    launch_updates=0
+    history=deque(guard["history"],maxlen=args.outlier_window)
     initial_head=unwrap(model).mel_head.weight.detach().clone() if args.verify_guidance else None
-    def update(loss, optimizer, module, scale):
-        scale.scale(loss).backward()
-        scale.unscale_(optimizer)
-        norm=nn.utils.clip_grad_norm_(module.parameters(),10,error_if_nonfinite=not amp)
-        old=scale.get_scale()
-        scale.step(optimizer)
-        scale.update()
-        return norm, scale.get_scale()>=old
     for batch in loader:
-        torch.manual_seed(args.seed+step*world+rank)
-        if cuda: torch.cuda.manual_seed(args.seed+step*world+rank)
         batch=move(batch,device)
         if args.benchmark and step==initial_step+10:
             if cuda: torch.cuda.synchronize(device)
             if world>1: dist.barrier()
             bench_start=time.monotonic()
-        dl=adv=fm=None
         warm=min(1.,(step+1)/max(1,args.warmup))
         progress=min(1.,max(0.,(step-args.warmup)/max(1,args.schedule_steps-args.warmup)))
         lr=args.lr*warm*(.1+.9*(1+math.cos(math.pi*progress))/2)
-        for o in (opt,dopt):
-            if o:
-                for group in o.param_groups: group["lr"]=lr
-        opt.zero_grad(set_to_none=True)
-        if kind=="acoustic":
-            prob=0.0 if args.init_acoustic else max(0.,1-max(0,step-args.teacher_hold)/max(1,args.teacher_ramp))
-            with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=amp):
-                loss,mel_parts,audio_parts=guided_loss(model,guide,spectral,batch,c,args,weights,
-                                                       ramp=min(1.,(step+1)/args.audio_ramp),
-                                                       verify=args.verify_guidance and step==initial_step)
-                mel_loss=mel_parts[0]
+        for group in opt.param_groups: group["lr"]=lr
+        ramp=min(1.,(step+1)/args.audio_ramp)
+        applied=False
+        # Repeat the identical batch, dropout seed and waveform crops. DDP
+        # backward completes before retries; never step on only one rank.
+        for attempt in range(args.max_retries+1):
+            torch.manual_seed(args.seed+step*world+rank)
+            if cuda: torch.cuda.manual_seed(args.seed+step*world+rank)
+            opt.zero_grad(set_to_none=True)
+            use_amp=amp and not (attempt>0 and attempt==args.max_retries)
+            monitor=args.verify_guidance and (step==initial_step or step%args.gradient_check_every==0) and attempt==0
+            with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=use_amp):
+                loss,mel_parts,audio_parts,per_sample=guided_loss(model,guide,spectral,batch,c,args,weights,
+                                                                  ramp=ramp,verify=monitor)
+            finite=torch.isfinite(torch.cat((loss.detach().float().reshape(1),mel_parts.detach(),audio_parts.detach(),per_sample))).all()
+            if global_any(not bool(finite),device):
+                append_event(out/f"guard_rank{rank}.jsonl",{"step":step+1,"attempt":attempt,
+                             "reason":"nonfinite_forward_abort","samples":batch["sample_info"]})
+                # An invalid forward has not completed DDP backward. Fail closed
+                # rather than starting another forward with a pending reducer.
+                raise RuntimeError("Nonfinite forward loss; resume from last valid checkpoint")
+            grad_norm,applied=safe_update(loss,opt,model,scaler,device)
+            if applied:
+                guard["updates"]+=1
+                launch_updates+=1
+                guard["consecutive_skips"]=0
+                if attempt>0 and not use_amp and amp: guard["fp32_recoveries"]+=1
+                break
+            if attempt<args.max_retries: guard["retries"]+=1
+            append_event(out/f"guard_rank{rank}.jsonl",{"step":step+1,"attempt":attempt,
+                         "reason":"nonfinite_gradient","amp_forward":use_amp,"scale":scaler.get_scale(),
+                         "will_retry":attempt<args.max_retries,"samples":batch["sample_info"]})
+        if not applied:
+            guard["skipped"]+=1
+            guard["consecutive_skips"]+=1
+            if guard["consecutive_skips"]>=args.max_consecutive_skips:
+                raise RuntimeError("Too many consecutive failed batches; resume from last valid checkpoint")
+        if any(p.grad is not None for p in guide.parameters()):
+            raise RuntimeError("Frozen vocoder received parameter gradients")
+        # Equal-size batches allow all ranks to maintain the same rolling history.
+        # Outliers are diagnostics only, with per-sample raw Mel MAE and separate
+        # batch-level audio losses. No data or valid gradient is discarded.
+        if world>1:
+            all_errors=[torch.empty_like(per_sample) for _ in range(world)]
+            dist.all_gather(all_errors,per_sample.contiguous())
+            errors=torch.cat(all_errors).cpu().tolist()
         else:
-            mel,pitch,real=predicted_crops(frozen,batch,c,args.segment,args.context) if frozen is not None else batch
-            with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=amp):
-                full=model(mel,pitch)
-            fake=full[:,args.context*c.hop:(args.context+args.segment)*c.hop]
-            lengths=torch.full((len(real),),real.shape[-1],device=device,dtype=torch.long)
-            # Spectral operations remain FP32; cached mel is the input, not recomputed here.
-            stft,mel_loss=spectral(fake.float(),real.float(),lengths)
-            loss=2*stft+10*mel_loss
-            if step>=args.gan_start:
-                dopt.zero_grad(set_to_none=True)
-                # One DDP forward for both real and fake, then one backward.
-                with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=critic_amp):
-                    scores=critic(torch.cat((real,fake.detach()),0).float())
-                n=len(real)
-                r=[(v[:n],[f[:n] for f in fs]) for v,fs in scores]
-                f=[(v[n:],[f[n:] for f in fs]) for v,fs in scores]
-                dl=discriminator_loss(r,f)
-                update(dl,dopt,critic,ds_scaler)
-                raw=unwrap(critic)
-                raw.requires_grad_(False)
-                try:
-                    # Recompute real features after the discriminator update.
-                    # Do not reuse stale pre-update features. Disable weight cache
-                    # across no_grad/grad forwards and parameter updates.
-                    with torch.autocast(device_type=device.type,dtype=torch.float16,enabled=critic_amp,cache_enabled=False):
-                        with torch.no_grad(): target=raw(real.float())
-                        predicted=raw(fake.float())
-                    adv,fm=generator_gan_loss(target,predicted)
-                    ramp=min(1.,(step-args.gan_start+1)/1000)
-                    loss=loss+ramp*(adv+10*fm)
-                    update(loss,opt,model,scaler)
-                finally: raw.requires_grad_(True)
-            else:
-                update(loss,opt,model,scaler)
-        if kind=="acoustic":
-            # All ranks must make the same decision before DDP backward.
-            finite=torch.isfinite(torch.stack((loss.detach().float(),*mel_parts.detach(),*audio_parts.detach()))).all()
-            flag=torch.tensor(int(not bool(finite)),device=device)
-            if world>1: dist.all_reduce(flag,op=dist.ReduceOp.MAX)
-            if flag.item(): raise RuntimeError("Nonfinite acoustic/audio loss")
-            grad_norm, applied=update(loss,opt,model,scaler)
-            updates+=int(applied)
-            skipped+=int(not applied)
-            if any(p.grad is not None for p in guide.parameters()):
-                raise RuntimeError("Frozen vocoder received parameter gradients")
+            errors=per_sample.cpu().tolist()
+        threshold=outlier_threshold(history)
+        if threshold is not None:
+            for j,value in enumerate(errors[rank*len(per_sample):(rank+1)*len(per_sample)]):
+                if value>threshold:
+                    append_event(out/f"outliers_rank{rank}.jsonl",{"step":step+1,
+                                 **batch["sample_info"][j],"mel_mae":value,"threshold":threshold,
+                                 "batch_audio_stft":float(audio_parts[0].detach()),
+                                 "batch_audio_mel":float(audio_parts[1].detach()),"update_applied":applied})
+        history.extend(errors)
+        guard["history"]=list(history)
+        mel_loss=mel_parts[0]
+        dl=adv=fm=None
         step+=1
         stop=(step>=args.steps or time.monotonic()-start>=args.max_seconds or
               (args.stop_file is not None and args.stop_file.exists()))
@@ -550,7 +619,7 @@ def main():
                         "generator_scale":scaler.get_scale(),"critic_scale":ds_scaler.get_scale()}
                 if kind=="acoustic": record.update(mel_time=float(metrics[2]),mel_freq=float(metrics[3]),mel_accel=float(metrics[4]),
                     audio_stft=float(metrics[5]),audio_mel=float(metrics[6]),local_contrast=float(metrics[7]),
-                    grad_norm=float(grad_norm) if torch.isfinite(grad_norm) else None,updates=updates,skipped_updates=skipped,audio_ramp=min(1.,step/args.audio_ramp))
+                    grad_norm=float(grad_norm) if torch.isfinite(grad_norm) else None,updates=guard["updates"],skipped_updates=guard["skipped"],retries=guard["retries"],fp32_recoveries=guard["fp32_recoveries"],audio_ramp=min(1.,step/args.audio_ramp))
                 if dl is not None: record.update(discriminator=float(metrics[2]),adversarial=float(metrics[3]),feature_matching=float(metrics[4]))
                 if cuda: record["peak_vram_gib"]=torch.cuda.max_memory_allocated(device)/1024**3
                 print(json.dumps(record),flush=True)
@@ -565,9 +634,9 @@ def main():
         if step%args.save_every==0 or stop:
             if primary:
                 raw=unwrap(model)
-                validate_acoustic(step)
+                save_best(validate_acoustic(step),step)
                 state={"format":FORMAT,"kind":kind,"config":c.to_dict(),"recipe":recipe,"step":step,
-                       "model":raw.state_dict(),"optimizer":opt.state_dict(),"scaler":scaler.state_dict()}
+                       "model":raw.state_dict(),"optimizer":opt.state_dict(),"scaler":scaler.state_dict(),"guard":guard}
                 if critic is not None:
                     state.update(critic=unwrap(critic).state_dict(),doptimizer=dopt.state_dict(),dscaler=ds_scaler.state_dict())
                 atomic_save(state,out/"last.pt")
@@ -581,14 +650,14 @@ def main():
                     print("[HISTORICO LOCAL]",path,flush=True)
             if world>1: dist.barrier()
         if stop: break
-    if initial_step<args.steps and updates==0:
+    if initial_step<args.steps and launch_updates==0:
         raise RuntimeError("No successful acoustic optimizer update")
     if args.verify_guidance:
         delta=(unwrap(model).mel_head.weight.detach()-initial_head).abs().max()
-        if not torch.isfinite(delta) or not (delta>0) or updates==0:
+        if not torch.isfinite(delta) or not (delta>0) or launch_updates==0:
             raise RuntimeError("Smoke did not modify acoustic mel head")
         if primary:
-            print(json.dumps({"guidance_run_complete":True,"updates":updates,"skipped_updates":skipped,
+            print(json.dumps({"guidance_run_complete":True,"updates":guard["updates"],"skipped_updates":guard["skipped"],
                               "mel_head_max_weight_change":float(delta)}),flush=True)
     if world>1: dist.destroy_process_group()
 
