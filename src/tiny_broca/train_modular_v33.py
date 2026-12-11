@@ -212,6 +212,13 @@ def main():
         opt.load_state_dict(state["optimizer"])
         step=int(state["step"])
         best=state["best"]
+        if primary:
+            for label,info in best.items():
+                archive=out/f"best_{label}_{info['step']:06d}.pt"
+                if not archive.exists(): raise FileNotFoundError(archive)
+                portable=torch.load(archive,map_location="cpu",weights_only=True)
+                if portable["step"]!=info["step"]: raise ValueError("Best archive mismatch")
+                atomic_save(portable,out/f"best_{label}.pt")
         del state
     elif last.exists(): raise FileExistsError("Use --resume")
     if step>a.steps: raise ValueError("Target less than current step")
@@ -251,18 +258,20 @@ def main():
             score=sum(v["audio_mel"] for k,v in report.items() if k.endswith("/"+label))/len(groups)
             if label not in best or score<best[label]["score"]:
                 best[label]={"step":at,"score":score}
+                atomic_save(portable,out/f"best_{label}_{at:06d}.pt")
                 atomic_save(portable,out/f"best_{label}.pt")
         atomic_save(portable,out/"vocoder.pt")
         if at%1000==0 or at==a.steps: atomic_save(portable,out/f"vocoder_{at:06d}.pt")
         atomic_save({**portable,"recipe":recipe,"optimizer":opt.state_dict(),"best":best},last)
 
-    if step==0:
+    if step==0 and not a.resume:
         if primary: save(0,validate(0))
         if world>1: dist.barrier()
     loader=DataLoader(train,batch_sampler=StepBatches(len(train),a.batch,rank,world,a.seed,step,a.steps),
                       num_workers=a.workers,pin_memory=cuda,collate_fn=cpu_collate,
                       persistent_workers=a.workers>0,multiprocessing_context="spawn" if a.workers else None)
     start=time.monotonic()
+    start_step=step
     for b in loader:
         torch.manual_seed(a.seed+step*world+rank)
         b={k:v.to(device,non_blocking=True) for k,v in b.items()}
@@ -296,7 +305,7 @@ def main():
         if step%50==0 or stop:
             record={"step":step,"loss":float(loss.detach()),"stft":float(st.detach()),"audio_mel":float(ml.detach()),
                     "feature":float(fm.detach()),"alpha":float(alpha.mean()),"grad_norm":float(norm),
-                    "peak":float(f.detach().abs().max()),**{k:float(v.detach()) for k,v in extra.items()}}
+                    "peak":float(f.detach().abs().max()),"steps_per_second":(step-start_step)/max(time.monotonic()-start,1e-6),**{k:float(v.detach()) for k,v in extra.items()}}
             if primary: print(json.dumps(record,allow_nan=False),flush=True)
         if step%a.save_every==0 or stop:
             if primary: save(step,validate(step))
