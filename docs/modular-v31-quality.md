@@ -1,0 +1,9 @@
+# V3.1 — quality audit
+
+Use notebooks/kaggle_modular_8m_v31.ipynb. The scanner reads the existing cache, using the V1 100k acoustic checkpoint and real durations to rank individual Mel MAE, quiet/active energy proxies, clipping, DC offset and repeated Portuguese contractions. These scores are not objective labels of noise. Legitimate speech may rank high, and artifacts may be missed. Scan covers M1 training rows only, not validation. The journal is resumable within the same filesystem and source identity. The CSV includes utterance text: handle private data accordingly.
+
+Review the original audio before rejecting. The three previously reported IDs are prefilled only for playback, because it is not known which two recordings were noisy. Explicitly set REJECT_IDS and SAVE_REVIEW=True. The training-only filter is tied to the manifest SHA and its hash is part of the resume recipe. Unknown IDs fail closed. The validation set and original cache remain untouched. Backup of the filter is optional; preserve the JSON and local scan journal across Kaggle sessions if needed. No full-cache duplication.
+
+The optional spectral-subtraction preview may reduce steady noise but can damage speech. It does not replace the cached waveform or participate in training. To use repaired recordings, regenerate waveform/Mel/F0 and alignment using the original preprocessing workflow; do not simply replace cached wave tensors.
+
+The new experiment starts from V1 by default, uses the same V3 loss weights and frozen vocoder, and changes only the training inclusion set. Use SMOKE=True before the full run. Compare the same held-out samples and free-text audio with original V1/V3; no guarantee of improved quality. If cleaning alone is insufficient, investigate the loss balance or architecture in a separate experiment. Unit tests are authored but not executed here: python -m unittest discover -s tests -p test_quality_scan.py.
