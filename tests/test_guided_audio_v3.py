@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import torch
 from tiny_broca.modular import MelVocoder
 from tiny_broca.train_modular_v3 import (
-    PowerSpectralLoss, guided_audio_loss, local_contrast_loss,
+    PowerSpectralLoss, guided_audio_loss, local_contrast_loss, crop,
 )
 
 
@@ -30,6 +30,19 @@ class GuidedAudioTests(unittest.TestCase):
         self.assertTrue(all(p.grad is None for p in voc.parameters()))
         for k,v in voc.state_dict().items():
             torch.testing.assert_close(v, original[k])
+
+    def test_crop_alignment_at_start_middle_end(self):
+        hop, frames, size, context = 4, 24, 16, 32
+        mel = torch.arange(frames).float().unsqueeze(-1)
+        pitch = mel.repeat(1, 2)
+        wave = torch.arange(frames*hop).float()
+        for start in (0, 4, 8):
+            m,p,w = crop(mel,pitch,wave,frames,start,size,context,hop)
+            self.assertEqual(m.shape[0],size+2*context)
+            torch.testing.assert_close(m[context:context+size],mel[start:start+size])
+            torch.testing.assert_close(p[context:context+size],pitch[start:start+size])
+            torch.testing.assert_close(w,wave[start*hop:(start+size)*hop])
+            self.assertEqual(w.numel(),size*hop)
 
     def test_contrast_ignores_padding(self):
         a = torch.randn(1, 6, 80, requires_grad=True)
