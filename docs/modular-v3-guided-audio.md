@@ -14,3 +14,7 @@ The V1/V2 architectures and weights remain unchanged. V3 optimizes acoustic weig
 - If audio quality does not improve, compare original vs adjusted guide in separate runs or investigate source-filter architecture. No change to deployment inference model; use the guide vocoder paired with V3 acoustic.
 
 Tests were authored but not run in the authoring environment. Validate in Kaggle before long runs.
+
+## Audit revision
+
+The notebook now defaults to `guided-v3-v1-audit` to avoid mixing training recipes. A fresh smoke executes the CPU unit tests and verifies that the audio objective alone has a finite, nonzero gradient with respect to the predicted mel on the first real batch. Step-zero validation provides a baseline with the same held-out examples. Nonfinite losses abort before DDP backward. A successful smoke must report actual optimizer updates, not only saved checkpoint files. The exact repository test suite and T4 training still require execution in Kaggle.
