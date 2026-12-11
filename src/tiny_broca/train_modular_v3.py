@@ -517,6 +517,12 @@ def main():
             old=guard["best"].get(name)
             if old is None or value<old["score"]:
                 guard["best"][name]={"score":value,"step":at_step}
+                # Archive the exact step as well, so a partial remote upload
+                # cannot make the best checkpoint impossible to reconstruct.
+                archive=out/"checkpoints"
+                archive.mkdir(exist_ok=True)
+                snapshot=archive/f"{kind}_{at_step:06d}.pt"
+                if not snapshot.exists(): atomic_save(portable_state(at_step),snapshot)
                 atomic_save(portable_state(at_step),out/f"best_{name}.pt")
                 print(json.dumps({"best":name,"step":at_step,"score":value}),flush=True)
 
@@ -632,6 +638,8 @@ def main():
                 print(json.dumps({"benchmark_steps":step-initial_step-10,"benchmark_seconds":duration,
                                   "benchmark_steps_per_second":(step-initial_step-10)/max(duration,1e-6)}),flush=True)
         if step%args.save_every==0 or stop:
+            if launch_updates==0:
+                raise RuntimeError("No successful updates; preserve previous checkpoint")
             if primary:
                 raw=unwrap(model)
                 save_best(validate_acoustic(step),step)
