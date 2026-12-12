@@ -94,3 +94,12 @@ inference, parity benchmark, or CUDA provider initialization was run here.
 Run the notebook benchmark on Kaggle before launching workers. If
 `cuda-both` cannot activate CUDA for both ONNX sessions, use `cuda-nisqa` or
 CPU; do not treat a provider warning as a successful GPU run.
+
+## CUDA memory recovery
+
+The Kaggle `cuda-both` benchmark reported an ONNX convolution allocation
+failure requesting 794726400 bytes. CUDA DNSMOS now evaluates one window
+at a time, while NISQA retains its configured utterance batch. CPU DNSMOS
+retains sixteen windows. This reduces CUDA workspace pressure; actual T4
+execution still requires the parity benchmark. No model or cache reinstall
+is necessary if the CUDA runtime is already installed.

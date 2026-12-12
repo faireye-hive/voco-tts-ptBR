@@ -79,6 +79,8 @@ class Scorer:
         self.n=importlib.import_module("torchmetrics.functional.audio.nisqa")
         self.device=torch.device(device)
         self.dns_device=self.device if dns_cuda else torch.device("cpu")
+        # ONNX CUDA convolution workspaces can exhaust T4 VRAM with 16 windows.
+        self.dns_window_batch=1 if dns_cuda else 16
         if self.device.type=="cuda" and not torch.cuda.is_available():
             raise RuntimeError(f"NISQA CUDA requested on {self.device}, but torch.cuda.is_available() is false")
         if dns_cuda and (self.device.type!="cuda" or "CUDAExecutionProvider" not in ort.get_available_providers()):
@@ -163,12 +165,12 @@ class Scorer:
             if not count: raise RuntimeError("Reference DNSMOS produced no valid windows")
         result=[[] for _ in waves]
         # Bound ONNX memory, preserve the reference per-window preprocessing.
-        for start in range(0,len(segments),16):
-            x=np.stack(segments[start:start+16])
+        for start in range(0,len(segments),self.dns_window_batch):
+            x=np.stack(segments[start:start+self.dns_window_batch])
             # Per-window preprocessing avoids changing librosa reduction order.
             m=np.concatenate([d._audio_melspec(z[None,:-160]) for z in x],axis=0).astype("float32")
             pred=d._polyfit_val(np.concatenate([self._run(self.p808,m),self._run(self.sig,x)],axis=-1,dtype="float64"),False)
-            for owner,row in zip(owners[start:start+16],pred):
+            for owner,row in zip(owners[start:start+self.dns_window_batch],pred):
                 result[owner].append(row)
         return torch.from_numpy(np.stack([np.mean(x,axis=0) for x in result]))
 
@@ -306,7 +308,7 @@ def benchmark(cache,paths,device,threads,batch,dns_cuda=False,n=24,tolerance=.03
         "speedup":oldtime/newtime,"max_delta_reference":err,"max_delta_legacy":history,
         "classification_flips":flips,"tolerance":tolerance,
         "onnxruntime":ort.__version__,"onnx_available_providers":ort.get_available_providers(),
-        "dns_providers":fast.dns_providers,
+        "dns_providers":fast.dns_providers,"dns_window_batch":fast.dns_window_batch,
         "dns_provider_options":fast.dns_provider_options,
         "nisqa_device":str(fast.device),"torch_cuda_available":torch.cuda.is_available(),
         "torch_cuda_version":torch.version.cuda}
