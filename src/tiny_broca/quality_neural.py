@@ -17,6 +17,7 @@ from .quality_scan import read_rows, save_json, signal_metrics
 POLICY="neural-quality-v2"
 DNS=("dns_p808","dns_sig","dns_bak","dns_ovrl")
 NIS=("nis_mos","nis_noise","nis_discontinuity","nis_coloration","nis_loudness")
+DEFAULT_CUTOFFS={"dns_ovrl":2.5,"dns_sig":2.8,"dns_bak":2.8,"nis_mos":2.8}
 
 
 def expected_rows(cache):
@@ -109,18 +110,19 @@ def scan(cache,output,shard=0,shards=1,threads=2,nisqa=False,limit=0,save_every=
     print(f"Shard {shard}: {len(records)}/{len(assigned)} complete",flush=True)
 
 
-def classify(r,strict=False):
+def classify(r,strict=False,cutoffs=None):
     """Hard signal defects and absolute neural thresholds; no forced percentile quota."""
     if r["rms"]<1e-5: return "hard",["near_silent"]
     if r["clip_fraction"]>=.01: return "hard",["severe_clipping"]
     if r["dc_offset"]>=.01 and r["dc_offset"]>=.15*r["rms"]:
         return "hard",["large_dc_offset"]
     # Score dimensions are correlated; do not treat them as independent votes.
+    cuts=DEFAULT_CUTOFFS if cutoffs is None else cutoffs
     severe=[]
-    if r["dns_ovrl"]<2.5: severe.append("dns_overall_severe")
-    if r["dns_sig"]<2.8: severe.append("dns_voice_severe")
-    if r["dns_bak"]<2.8: severe.append("dns_background_severe")
-    if r.get("nis_mos",5.)<2.8: severe.append("nisqa_severe")
+    if r["dns_ovrl"]<cuts["dns_ovrl"]: severe.append("dns_overall_severe")
+    if r["dns_sig"]<cuts["dns_sig"]: severe.append("dns_voice_severe")
+    if r["dns_bak"]<cuts["dns_bak"]: severe.append("dns_background_severe")
+    if r.get("nis_mos",5.)<cuts["nis_mos"]: severe.append("nisqa_severe")
     if severe: return "reject",severe
     soft=[]
     if r["dns_ovrl"]<3.2: soft.append("dns_overall_low")
@@ -137,8 +139,11 @@ def classify(r,strict=False):
     return ("suspect" if soft else "keep"),soft
 
 
-def build(cache,scan_dir,output,base_filter=None,strict=False,max_fraction=.20):
+def build(cache,scan_dir,output,base_filter=None,strict=False,max_fraction=.20,dns_ovrl=2.5,dns_sig=2.8,dns_bak=2.8,nis_mos=2.8):
     import pandas as pd
+    cuts={"dns_ovrl":dns_ovrl,"dns_sig":dns_sig,"dns_bak":dns_bak,"nis_mos":nis_mos}
+    if any(not math.isfinite(v) or not 1<=v<=5 for v in cuts.values()):
+        raise ValueError("Cutoffs must be between 1 and 5")
     if not 0<max_fraction<=1:
         raise ValueError("max_fraction must be in (0,1]")
     manifest,rows=expected_rows(cache)
@@ -172,13 +177,15 @@ def build(cache,scan_dir,output,base_filter=None,strict=False,max_fraction=.20):
             keys=DNS+(NIS if ident["nisqa"] else ())
             if not all(k in r and math.isfinite(r[k]) for k in keys):
                 raise ValueError("Missing or invalid neural score")
-        status,reasons=classify(r,strict)
+        status,reasons=classify(r,strict,cuts)
         if r["id"] in base:
             status="hard" if status=="hard" else "reject"
             reasons=sorted(set(reasons+["existing_filter"]))
         report.append({**r,"status":status,"reasons":";".join(reasons)})
     rejected=sorted(r["id"] for r in report if r["status"] in ("hard","reject"))
     output.mkdir(parents=True,exist_ok=True)
+    # Invalidate a stale export if a different build is attempted here.
+    (output/"quality_filter.json").unlink(missing_ok=True)
     report.sort(key=lambda r:(0 if r["status"] in ("hard","reject") else 1 if r["status"]=="suspect" else 2,
                               r.get("dns_ovrl",0.),r["id"]))
     df=pd.DataFrame(report)
@@ -188,7 +195,7 @@ def build(cache,scan_dir,output,base_filter=None,strict=False,max_fraction=.20):
     summary={"total":len(expected),"rejected":len(rejected),"kept":len(expected)-len(rejected),
         "eligible_128_frames":len(eligible),"eligible_rejected":len(eligible&set(rejected)),
         "suspects":sum(r["status"]=="suspect" for r in report),"existing_filter":len(base),
-        "strict":strict,"max_fraction":max_fraction,"reasons":dict(Counter(k for r in report if r["status"] in ("hard","reject") for k in r["reasons"].split(";") if k))}
+        "strict":strict,"cutoffs":cuts,"max_fraction":max_fraction,"reasons":dict(Counter(k for r in report if r["status"] in ("hard","reject") for k in r["reasons"].split(";") if k))}
     save_json(output/"summary.json",summary)
     print(json.dumps(summary,ensure_ascii=False,indent=2),flush=True)
     # Report is always available, but do not export an unexpectedly large
@@ -196,7 +203,7 @@ def build(cache,scan_dir,output,base_filter=None,strict=False,max_fraction=.20):
     if len(rejected)>math.floor(len(expected)*max_fraction) or len(eligible&set(rejected))>math.floor(len(eligible)*max_fraction):
         raise ValueError("Quarantine exceeds safety cap. Review report before deliberately increasing cap.")
     payload={"train_manifest_sha256":manifest,"rejected_ids":rejected,
-             "policy":POLICY,"strict":strict,"max_fraction":max_fraction,
+             "policy":POLICY,"strict":strict,"cutoffs":cuts,"max_fraction":max_fraction,
              "scan_identity":ident,"base_filter_sha256":file_hash(base_filter) if base_filter else None}
     save_json(output/"quality_filter.json",payload)
     return payload
@@ -221,6 +228,8 @@ def main():
     b.add_argument("--base-filter",type=Path)
     b.add_argument("--strict",action="store_true")
     b.add_argument("--max-fraction",type=float,default=.20)
+    for key,value in DEFAULT_CUTOFFS.items():
+        b.add_argument("--"+key.replace("_","-"),type=float,default=value)
     args=vars(p.parse_args())
     mode=args.pop("mode")
     (scan if mode=="scan" else build)(**args)
