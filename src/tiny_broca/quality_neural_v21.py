@@ -67,7 +67,9 @@ def _pool(self,x,n_wins):
     att=self.linear2(self.dropout(self.activation(self.linear1(x)))).transpose(2,1)
     mask=torch.arange(att.shape[2],device=x.device)[None,:]<n_wins.to(x.device)[:,None]
     att=att.masked_fill(~mask.unsqueeze(1),float("-inf"))
-    return self.linear3(torch.bmm(att,torch.softmax(att,dim=2)).squeeze(1))
+    # Attention weights [B,1,T] pool the original features [B,T,C].
+    weights=torch.softmax(att,dim=2)
+    return self.linear3(torch.bmm(weights,x).squeeze(1))
 
 
 class Scorer:
