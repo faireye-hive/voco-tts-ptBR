@@ -4,7 +4,9 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import numpy as np
-from tiny_broca.quality_neural_v21 import Scorer,migrate
+import torch
+from torch import nn
+from tiny_broca.quality_neural_v21 import Scorer,migrate,_pool
 
 
 class FakeSession:
@@ -29,6 +31,38 @@ class V21Tests(unittest.TestCase):
         np.testing.assert_array_equal(s._run(fixed,x),s._run(dynamic,x))
         self.assertEqual(fixed.calls,[1,1,1])
         self.assertEqual(dynamic.calls,[3])
+
+    def test_attention_pool_matches_reference(self):
+        # Distinct sequence and channel dimensions reproduce the reported bug.
+        torch.manual_seed(42)
+        layer=nn.Module()
+        layer.linear1=nn.Linear(12,8)
+        layer.linear2=nn.Linear(8,1)
+        layer.linear3=nn.Linear(12,1)
+        layer.dropout=nn.Dropout(0.0)
+        layer.activation=nn.ReLU()
+        layer.eval()
+        x=torch.randn(16,101,12)
+        lengths=torch.tensor([101-i*3 for i in range(16)])
+        with torch.inference_mode():
+            expected=[]
+            for row,n in zip(x,lengths):
+                valid=row[:int(n)]
+                logits=layer.linear2(layer.activation(layer.linear1(valid)))
+                weights=logits.softmax(dim=0)
+                expected.append(layer.linear3((weights*valid).sum(dim=0)))
+            expected=torch.stack(expected)
+            result=_pool(layer,x,lengths)
+            self.assertEqual(result.shape,(16,1))
+            torch.testing.assert_close(result,expected,atol=1e-6,rtol=1e-5)
+            # Padded frames must never contribute to the pooled result.
+            mask=torch.arange(x.shape[1])[None,:]>=lengths[:,None]
+            changed=x.clone()
+            changed[mask]=1000
+            torch.testing.assert_close(_pool(layer,changed,lengths),expected,atol=1e-6,rtol=1e-5)
+            if torch.cuda.is_available():
+                result_gpu=_pool(layer.cuda(),x.cuda(),lengths).cpu()
+                torch.testing.assert_close(result_gpu,expected,atol=1e-5,rtol=1e-4)
 
     def test_repartition_and_resume(self):
         rows=[{"id":str(i)} for i in range(8)]
