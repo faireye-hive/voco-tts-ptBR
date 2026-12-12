@@ -6,7 +6,6 @@ The two GPU-only forward adaptations keep CPU lengths for pack_padded_sequence
 and construct attention masks on the tensor's device.
 """
 import argparse
-import hashlib
 import json
 import math
 import os
@@ -80,8 +79,14 @@ class Scorer:
         self.n=importlib.import_module("torchmetrics.functional.audio.nisqa")
         self.device=torch.device(device)
         self.dns_device=self.device if dns_cuda else torch.device("cpu")
+        if self.device.type=="cuda" and not torch.cuda.is_available():
+            raise RuntimeError(f"NISQA CUDA requested on {self.device}, but torch.cuda.is_available() is false")
         if dns_cuda and (self.device.type!="cuda" or "CUDAExecutionProvider" not in ort.get_available_providers()):
-            raise RuntimeError("DNSMOS CUDA requested but CUDAExecutionProvider unavailable")
+            raise RuntimeError(
+                "DNSMOS CUDA was requested, but this process has no usable CUDAExecutionProvider; "
+                f"onnxruntime={ort.__version__}, available={ort.get_available_providers()}. "
+                "Select cuda-nisqa to use explicit CPU DNSMOS, or repair the ONNX CUDA runtime."
+            )
         if self.device.type=="cuda":
             torch.cuda.set_device(self.device)
             torch.backends.cuda.matmul.allow_tf32=False
@@ -90,8 +95,29 @@ class Scorer:
         # Load/download sequentially in benchmark before worker launch.
         self.sig=self.d._cached_load_session(f"{self.d.DNSMOS_DIR}/DNSMOS/sig_bak_ovr.onnx",self.dns_device,threads)
         self.p808=self.d._cached_load_session(f"{self.d.DNSMOS_DIR}/DNSMOS/model_v8.onnx",self.dns_device,threads)
-        if dns_cuda and any("CUDAExecutionProvider" not in x.get_providers() for x in (self.sig,self.p808)):
-            raise RuntimeError("ONNX failed to activate CUDA")
+        self.dns_providers={"sig":self.sig.get_providers(),"p808":self.p808.get_providers()}
+        self.dns_provider_options={
+            "sig":self.sig.get_provider_options(),"p808":self.p808.get_provider_options()
+        }
+        if dns_cuda and any("CUDAExecutionProvider" not in p for p in self.dns_providers.values()):
+            raise RuntimeError(
+                "ONNX did not activate CUDAExecutionProvider for both DNSMOS models; "
+                f"onnxruntime={ort.__version()}, available={ort.get_available_providers()}, "
+                f"active={self.dns_providers}, options={self.dns_provider_options}. "
+                "No silent CPU fallback was used. Select cuda-nisqa for CPU DNSMOS."
+            )
+        if dns_cuda:
+            expected_device=self.device.index if self.device.index is not None else torch.cuda.current_device()
+            for model,options in self.dns_provider_options.items():
+                cuda_options=options.get("CUDAExecutionProvider",{})
+                active_device=cuda_options.get("device_id")
+                if active_device is not None and int(active_device)!=expected_device:
+                    raise RuntimeError(
+                        f"{model} DNSMOS session uses CUDA device {active_device}, expected {expected_device}; "
+                        f"provider options={cuda_options}"
+                    )
+        if not dns_cuda and any(p[0]!="CPUExecutionProvider" for p in self.dns_providers.values()):
+            raise RuntimeError(f"CPU DNSMOS requested but active ONNX providers are {self.dns_providers}")
         self.model,self.args=self.n._load_nisqa_model()
         self.model.eval().to(self.device)
         if self.device.type=="cuda":
@@ -102,12 +128,21 @@ class Scorer:
                     mod.forward=MethodType(_pool,mod)
 
     def _run(self,session,x):
-        # Some published ONNX graphs have a fixed batch=1.
+        # Published graphs may have any fixed batch size, including one.
         dim=session.get_inputs()[0].shape[0]
-        if isinstance(dim,int) and dim==1:
-            return np.concatenate([session.run(None,{"input_1":z[None]})[0] for z in x],axis=0)
-        if isinstance(dim,int) and dim!=len(x):
-            raise RuntimeError(f"Unsupported fixed ONNX batch {dim}")
+        if isinstance(dim,int):
+            if dim<1:
+                raise RuntimeError(f"Unsupported fixed ONNX batch {dim}")
+            outputs=[]
+            for start in range(0,len(x),dim):
+                batch=x[start:start+dim]
+                size=len(batch)
+                if size<dim:
+                    batch=np.concatenate((batch,np.repeat(batch[-1:],dim-size,axis=0)),axis=0)
+                outputs.append(session.run(None,{"input_1":batch})[0][:size])
+            if not outputs:
+                raise ValueError("ONNX input batch cannot be empty")
+            return np.concatenate(outputs,axis=0)
         return session.run(None,{"input_1":x})[0]
 
     def dns_batch(self,waves,sr):
@@ -184,6 +219,35 @@ def load_legacy(cache,paths):
     return old,records
 
 
+def validate_snapshot(snapshot,shard,ident,rows):
+    """Validate a V2.1 shard against its assigned rows before resuming it."""
+    if (snapshot.get("identity")!=ident or snapshot.get("shard")!=shard
+        or snapshot.get("limit")!=0):
+        raise ValueError(f"V2.1 snapshot header mismatch for shard {shard}")
+    assigned={str(row["id"]):row for row in rows[shard::ident["shards"]]}
+    records=snapshot.get("records")
+    if not isinstance(records,list):
+        raise ValueError("V2.1 snapshot records must be a list")
+    seen=set()
+    for record in records:
+        key=str(record.get("id"))
+        if key not in assigned or key in seen:
+            raise ValueError(f"Invalid or duplicate ID in V2.1 snapshot: {key}")
+        seen.add(key)
+        row=assigned[key]
+        if int(record.get("frames",-1))!=int(row["frames"]) or record.get("text")!=str(row.get("text","")):
+            raise ValueError(f"V2.1 snapshot row mismatch for ID {key}")
+        rms=record.get("rms")
+        if rms is None or not math.isfinite(float(rms)):
+            raise ValueError(f"Invalid RMS in V2.1 snapshot for ID {key}")
+        if float(rms)>=1e-5:
+            if not all(k in record and math.isfinite(float(record[k])) for k in SCORE_KEYS):
+                raise ValueError(f"Incomplete neural scores in V2.1 snapshot for ID {key}")
+        elif any(k in record for k in SCORE_KEYS):
+            raise ValueError(f"Silent row unexpectedly has neural scores for ID {key}")
+    return snapshot
+
+
 def migrate(cache,paths,output,ident):
     old,records=load_legacy(cache,paths)
     _,rows=expected_rows(cache)
@@ -194,10 +258,8 @@ def migrate(cache,paths,output,ident):
         header={"identity":ident,"shard":shard,"limit":0}
         if path.exists():
             current=json.loads(path.read_text())
-            if any(current[k]!=v for k,v in header.items()): raise ValueError("V2.1 identity changed")
+            validate_snapshot(current,shard,ident,rows)
             byid={r["id"]:r for r in current["records"]}
-            if len(byid)!=len(current["records"]) or not set(byid)<=set(assigned):
-                raise ValueError("Invalid V2.1 snapshot")
         else: byid={}
         for key in assigned:
             if key in records:
@@ -208,6 +270,7 @@ def migrate(cache,paths,output,ident):
 
 
 def benchmark(cache,paths,device,threads,batch,dns_cuda=False,n=24,tolerance=.03):
+    import onnxruntime as ort
     from torchmetrics.functional.audio.dnsmos import deep_noise_suppression_mean_opinion_score as dns
     from torchmetrics.functional.audio.nisqa import non_intrusive_speech_quality_assessment as nis
     cfg,ds,lookup=dataset(cache)
@@ -241,7 +304,12 @@ def benchmark(cache,paths,device,threads,batch,dns_cuda=False,n=24,tolerance=.03
               classify(a,False)[0]!=classify({**a,**b},False)[0] for a,b in zip(chosen,result))
     report={"samples":len(waves),"reference_seconds":oldtime,"fast_seconds":newtime,
         "speedup":oldtime/newtime,"max_delta_reference":err,"max_delta_legacy":history,
-        "classification_flips":flips,"tolerance":tolerance}
+        "classification_flips":flips,"tolerance":tolerance,
+        "onnxruntime":ort.__version__,"onnx_available_providers":ort.get_available_providers(),
+        "dns_providers":fast.dns_providers,
+        "dns_provider_options":fast.dns_provider_options,
+        "nisqa_device":str(fast.device),"torch_cuda_available":torch.cuda.is_available(),
+        "torch_cuda_version":torch.version.cuda}
     print(json.dumps(report,indent=2),flush=True)
     if max(*err.values(),*history.values())>tolerance or flips:
         raise RuntimeError("Parity gate failed; retain V2 or use CPU reference settings")
@@ -255,10 +323,9 @@ def scan(cache,output,ident,shard,device,dns_cuda=False):
     header={"identity":ident,"shard":shard,"limit":0}
     path=output/f"shard-{shard:03d}.json"
     old=json.loads(path.read_text())
-    if any(old[k]!=v for k,v in header.items()): raise ValueError("Snapshot mismatch")
+    validate_snapshot(old,shard,ident,rows)
     records=old["records"]
-    done={r["id"] for r in records}
-    if len(done)!=len(records) or not done<={str(r["id"]) for r in assigned}: raise ValueError("Invalid snapshot")
+    done={str(r["id"]) for r in records}
     remaining=[r for r in assigned if str(r["id"]) not in done]
     scorer=Scorer(device,ident["threads"],dns_cuda)
     batch=ident["batch"]
