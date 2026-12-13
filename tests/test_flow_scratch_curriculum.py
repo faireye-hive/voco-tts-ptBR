@@ -1,7 +1,8 @@
-import csv,json,sys,tempfile,unittest
+import importlib.util,unittest
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'scripts'))
-from train_flow_tts_scratch_kaggle import quality_pools,phase_for_step,batch_indices
+spec=importlib.util.spec_from_file_location('scratch_curriculum_trainer',Path(__file__).resolve().parents[1]/'scripts/train_flow_tts_scratch_kaggle.py')
+trainer=importlib.util.module_from_spec(spec);spec.loader.exec_module(trainer)
+quality_pools,phase_for_step,batch_indices=trainer.quality_pools,trainer.phase_for_step,trainer.batch_indices
 
 class CurriculumTests(unittest.TestCase):
     def test_phase_and_rejections(self):
