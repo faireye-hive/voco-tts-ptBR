@@ -1,5 +1,5 @@
 """Strict PT-BR refinement from a trained Scratch checkpoint; preserve quality scores."""
-import argparse,csv,hashlib,json,os,time
+import argparse,csv,hashlib,json,os,time,copy,math
 from datetime import timedelta
 from pathlib import Path
 import torch
@@ -50,6 +50,18 @@ def accent_pool(rows, keep, accents):
     if not chosen:raise ValueError('No PT-BR KEEP candidates')
     return chosen,counts
 
+# Only this published pre-override trainer revision may be migrated.
+LEGACY_PTBR_HASH='beef692782d57fd5bc2a0aa9b5adf41a66ac03bac49a255f25931b40fd51a8e5'
+
+def recipe_compatible(saved,current):
+    if saved==current:return True
+    upgraded=copy.deepcopy(saved)
+    name='train_flow_tts_scratch_ptbr.py'
+    hashes=upgraded.get('code_hashes',{})
+    if hashes.get(name)!=LEGACY_PTBR_HASH:return False
+    hashes[name]=current['code_hashes'][name]
+    return upgraded==current
+
 def phase_for_step(step,clean_at):
     return 'keep' if step>=clean_at else 'keep+suspect'
 
@@ -89,6 +101,7 @@ def main():
     p.add_argument('--width',type=int,default=208)
     p.add_argument('--layers',type=int,default=8)
     p.add_argument('--lr',type=float,default=1e-4)
+    p.add_argument('--lr-override',type=float,help='Reduce effective LR on resume; original recipe stays fixed')
     p.add_argument('--teacher-hold',type=int,default=0)
     p.add_argument('--teacher-ramp',type=int,default=1)
     p.add_argument('--energy-weight',type=float,default=.15)
@@ -101,6 +114,8 @@ def main():
     a=p.parse_args()
     if min(a.steps,a.seconds,a.batch,a.save_every,a.eval_limit,a.width,a.layers,a.ode_steps,a.teacher_ramp,a.threads)<1 or a.clean_at!=0 or a.lr<=0 or not 0<a.clean_lr_factor<=1 or min(a.teacher_hold,a.energy_weight,a.continuity_weight)<0:
         p.error('Invalid recipe')
+    if a.lr_override is not None and (not a.resume or not math.isfinite(a.lr_override) or a.lr_override<=0):
+        p.error('--lr-override requires --resume and a finite positive LR')
     rank,local,world=(int(os.environ.get(k,d)) for k,d in (('RANK','0'),('LOCAL_RANK','0'),('WORLD_SIZE','1')))
     if a.device=='cuda':
         if not torch.cuda.is_available():raise RuntimeError('Enable GPU')
@@ -153,26 +168,38 @@ def main():
     del initial
     opt=torch.optim.AdamW(model.parameters(),lr=a.lr)
     out=a.output;last=out/'last.pt';step=0;best=float('inf')
+    effective_lr=a.lr*a.clean_lr_factor
+    lr_history=[{'step':0,'lr':effective_lr}]
     if a.resume:
         ck=torch.load(last,map_location='cpu',weights_only=True)
-        if ck['format']!='flow-tts-scratch-kaggle-v1' or ck['recipe']!=recipe or ck['config']!=c.to_dict():
+        if ck['format']!='flow-tts-scratch-kaggle-v1' or not recipe_compatible(ck['recipe'],recipe) or ck['config']!=c.to_dict():
             raise ValueError('Resume recipe mismatch; preserve your run and use the original settings')
         model.load_state_dict(ck['model']);opt.load_state_dict(ck['optimizer'])
-        step=int(ck['step']);best=float(ck['best']);del ck
+        step=int(ck['step']);best=float(ck['best'])
+        effective_lr=float(ck.get('effective_lr',effective_lr))
+        lr_history=ck.get('lr_history',lr_history)
+        if a.lr_override is not None:
+            if a.lr_override>effective_lr:raise ValueError('Override must not increase the current LR')
+            if a.lr_override<effective_lr:
+                lr_history.append({'step':step,'lr':float(a.lr_override)})
+                effective_lr=float(a.lr_override)
+        del ck
     elif last.exists():raise ValueError('Run exists; use --resume')
+    for group in opt.param_groups:group['lr']=effective_lr
     if rank==0:
         out.mkdir(parents=True,exist_ok=True)
         voc=MelVocoder(c);load_model(a.vocoder,'vocoder',voc,c)
         voc.to(device).eval().requires_grad_(False)
         print(f'Refinamento KEEP + PT-BR: {len(clean)} | excluídos do KEEP: {accent_counts["pt_pt"]} PT-PT, {accent_counts["uncertain"]} incertos | holdout {len(val)}',flush=True)
         print(f'Origem: {origin_step} passos | atualizações novas: {step} | otimizador novo no início do refinamento',flush=True)
+        print(f'LR efetivo: {effective_lr} | histórico: {lr_history}',flush=True)
         print(f'Acústico refinamento {sum(p.numel() for p in model.parameters()):,} | GPUs/processos {world} | batch/GPU {a.batch} | passo {step}',flush=True)
     objective=Objective(model,a.energy_weight,a.continuity_weight)
     wrapped=DDP(objective,device_ids=[local] if a.device=='cuda' else None,broadcast_buffers=False) if world>1 else objective
     def save(path):
         atomic_save(dict(format='flow-tts-scratch-kaggle-v1',config=c.to_dict(),recipe=recipe,
                          model=model.state_dict(),optimizer=opt.state_dict(),step=step,best=best,
-                         next_phase=phase_for_step(step,a.clean_at)),path)
+                         next_phase=phase_for_step(step,a.clean_at),effective_lr=effective_lr,lr_history=lr_history),path)
     @torch.inference_mode()
     def evaluate():
         nonlocal best
@@ -181,7 +208,7 @@ def main():
             sample=va[i];b=collate([sample],device)
             args=(b['tokens'],b['stress'],b['token_lengths'],b['speakers'])
             m,p,n=model.synthesize_features(*args,durations=b['durations'],steps=a.ode_steps,generator=torch.Generator(device=device).manual_seed(1000+j))
-            row=dict(step=step,accumulated_step=origin_step+step,id=str(va.rows[i]['id']),mel_l1=float((m-b['mel']).abs().mean()),next_phase=phase_for_step(step,a.clean_at))
+            row=dict(step=step,accumulated_step=origin_step+step,id=str(va.rows[i]['id']),mel_l1=float((m-b['mel']).abs().mean()),effective_lr=effective_lr,next_phase=phase_for_step(step,a.clean_at))
             if j<2:
                 folder=out/f'holdout_{j+1:02d}';folder.mkdir(exist_ok=True)
                 def wav(name,y):
@@ -212,7 +239,7 @@ def main():
         if stop.item():break
         phase=phase_for_step(step,a.clean_at)
         indices=clean if phase=='keep' else broad
-        lr=a.lr*(a.clean_lr_factor if phase=='keep' else 1.)
+        lr=effective_lr
         for group in opt.param_groups:group['lr']=lr
         if rank==0 and phase!=old_phase:print(f'[Currículo] passo {step} | keep+pt_br | {len(indices)} áudios | LR {lr}',flush=True)
         old_phase=phase

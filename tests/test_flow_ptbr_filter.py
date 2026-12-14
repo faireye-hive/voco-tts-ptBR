@@ -15,3 +15,12 @@ class AccentPoolTests(unittest.TestCase):
         with self.assertRaises(ValueError):trainer.accent_pool(rows,[0,1,2],accents[:-1])
         bad=[dict(r) for r in accents];bad[0]['pt_br']=.4;bad[0]['pt_pt']=.6
         with self.assertRaises(ValueError):trainer.accent_pool(rows,[0,1,2],bad)
+
+    def test_recipe_migration_only_known_hash(self):
+        name='train_flow_tts_scratch_ptbr.py'
+        old={'lr':.0001,'accent_sha':'a','code_hashes':{name:trainer.LEGACY_PTBR_HASH,'data.py':'x'}}
+        new={'lr':.0001,'accent_sha':'a','code_hashes':{name:'new','data.py':'x'}}
+        self.assertTrue(trainer.recipe_compatible(old,new))
+        self.assertFalse(trainer.recipe_compatible(old,{**new,'lr':.00005}))
+        self.assertFalse(trainer.recipe_compatible(old,{**new,'accent_sha':'b'}))
+        self.assertFalse(trainer.recipe_compatible({**old,'code_hashes':{name:'unknown','data.py':'x'}},new))
